@@ -14147,6 +14147,46 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Pins the {@code K.ndim} rule of https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1335, reduced from spektral's
+	 * {@code MinCutPool.orthogonality_loss}: a tensor converted from a NumPy array reaches the parameter with its shape unresolved, so its
+	 * spec is {@code shape=None}, and {@code K.ndim} reads the rank, which is {@code None} at trace time, so a check on it fails. Like
+	 * {@code x.shape.rank} (#809), the read is a rank-only requirement, so the signature is withheld and the function hybridizes with a
+	 * bare decorator. {@code orthogonality_loss} reaches {@code K.ndim} through its callee {@code modal_dot}, and {@code backend_ndim}
+	 * calls {@code tf.keras.backend.ndim} by its full path. {@code cast_only} reads no rank and keeps its unknown-rank signature, and
+	 * {@code ndim_ranked}'s known rank satisfies the read.
+	 */
+	@Test
+	public void testUnknownRankIntoKerasNdim() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Set<Function> functions = this.getFunctions();
+
+		for (String name : List.of("modal_dot", "orthogonality_loss", "backend_ndim")) {
+			Function function = findFunction(functions, name);
+			assertTrue("`" + name + "`'s parameter arrives with an unknown shape.",
+					function.getParameters().get(0).getTensorTypes().stream().anyMatch(t -> t.getDims() == null));
+			assertTrue("`" + name + "` passes its unknown-rank parameter to `K.ndim`.", function.getHasUnresolvedStaticallyReadAxes());
+			assertEquals("`" + name + "` hybridizes bare (P1); only the signature was unwritable.", P1, function.getPassingPrecondition());
+			assertTrue("`" + name + "` is converted.", function.getTransformations().contains(CONVERT_TO_HYBRID));
+			assertEquals("`" + name + "`'s signature is withheld.",
+					Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES),
+					function.getInferredInputSignatureAbsenceReason());
+		}
+
+		Function castOnly = findFunction(functions, "cast_only");
+		assertFalse("`cast_only` reads no rank.", castOnly.getHasUnresolvedStaticallyReadAxes());
+		assertEquals("`cast_only` hybridizes (P1).", P1, castOnly.getPassingPrecondition());
+		assertEquals("`cast_only` keeps its unknown-rank signature.", "[tf.TensorSpec(shape=None, dtype=tf.float32)]",
+				castOnly.getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
+
+		Function ndimRanked = findFunction(functions, "ndim_ranked");
+		assertFalse("`ndim_ranked`'s known rank satisfies `K.ndim`.", ndimRanked.getHasUnresolvedStaticallyReadAxes());
+		assertEquals("`ndim_ranked` hybridizes (P1).", P1, ndimRanked.getPassingPrecondition());
+		assertEquals("`ndim_ranked` keeps its signature.", "[tf.TensorSpec(shape=(4, 3), dtype=tf.float32)]",
+				ndimRanked.getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
+	}
+
+	/**
 	 * Pins the partial-rank withholding of https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1150, reduced from
 	 * tf-image's {@code _clip_random_with_bboxes}: one call passes a {@code .numpy()} array whose shape is unresolved and the others pass
 	 * rank-2 boxes, so the reduced spec is {@code shape=None}, though every call that resolved agrees on the rank. The signature is
