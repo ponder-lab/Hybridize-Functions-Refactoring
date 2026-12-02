@@ -97,6 +97,13 @@ class StaticShapeReadAnalysis {
 	/** Keras's static shape accessor: {@code K.int_shape(x)} is a static read, like {@code x.shape}. */
 	private static final String INT_SHAPE_MEMBER_NAME = "int_shape";
 
+	/**
+	 * Keras's rank accessor: {@code K.ndim(x)} reads {@code x}'s rank, like {@code x.shape.rank}, so it is {@code None} under an
+	 * unknown-rank signature and a trace-time integer under a known one: a rank-only read whose result launders
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1335).
+	 */
+	private static final String NDIM_MEMBER_NAME = "ndim";
+
 	/** The built-in {@code slice} constructor, into which a Python {@code x[a:b:c]} subscript is lowered. */
 	private static final String SLICE_BUILTIN_NAME = "slice";
 
@@ -281,8 +288,8 @@ class StaticShapeReadAnalysis {
 
 	/**
 	 * The two read populations a scan collects: {@code axisReads} are extent-sensitive (an axis read consumed at a sink, resolved
-	 * per-axis), while {@code rankReads} are rank-sensitive only ({@code as_list}, {@code rank}/{@code ndims}, {@code len}; #809), resolved
-	 * solely by whether the affected spec has a known rank.
+	 * per-axis), while {@code rankReads} are rank-sensitive only ({@code as_list}, {@code rank}/{@code ndims}, {@code len}; #809;
+	 * {@code K.ndim}; #1335), resolved solely by whether the affected spec has a known rank.
 	 */
 	record StaticShapeReads(Set<AxisRead> axisReads, Set<AxisRead> rankReads) {
 	}
@@ -718,9 +725,9 @@ class StaticShapeReadAnalysis {
 
 	/**
 	 * Handles the invoke-instruction cases that need no callee descent: laundering ({@code tf.shape}/{@code size}/{@code rank}), slice
-	 * narrowing, static {@code K.int_shape}, the sink tests ({@code tf.reshape}/{@code tf.range} targets; {@code add_weight}), the
-	 * {@code as_list()} call-result forwarding, and the rank-sensitive {@code len} sink (#809). Returns true iff the invoke was fully
-	 * handled here.
+	 * narrowing, static {@code K.int_shape}, the rank-only {@code K.ndim}, the sink tests ({@code tf.reshape}/{@code tf.range} targets;
+	 * {@code add_weight}), the {@code as_list()} call-result forwarding, and the rank-sensitive {@code len} sink (#809). Returns true iff
+	 * the invoke was fully handled here.
 	 */
 	private boolean handleInvoke(CGNode node, PythonInvokeInstruction invoke, DefUse defUse, int valueNumber, boolean valueColored,
 			Map<Integer, Set<Integer>> valueProvenance, Map<Integer, AxisRead> shapeDescriptors, Deque<Integer> worklist,
@@ -813,6 +820,14 @@ class StaticShapeReadAnalysis {
 
 			return true;
 		}
+
+		// `K.ndim(x)` reads `x`'s rank, like `x.shape.rank`: a rank-only requirement whose integer result launders (#1335).
+		if (valueColored && isMemberCall(invoke, defUse, NDIM_MEMBER_NAME, node, this.pointerAnalysis))
+			for (int j = 1; j < invoke.getNumberOfUses(); j++)
+				if (invoke.getUse(j) == valueNumber) {
+					rankReads.add(new AxisRead(valueProvenance.get(valueNumber), null));
+					return true;
+				}
 
 		// `add_weight(..., shape=...)` requires Python integer extents: a sink for any statically-read dimension among its arguments.
 		if (isMemberCall(invoke, defUse, ADD_WEIGHT_MEMBER_NAME, node, this.pointerAnalysis)) {
