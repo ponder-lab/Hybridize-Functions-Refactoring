@@ -16973,8 +16973,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * Through Ariadne 0.52.122, {@code reshape_to} had one node, which saw only the constant, and was refused with
 	 * PASSES_SHAPE_VALUE_ACROSS_BOUNDARY. From 0.52.123, {@code reshape_to} has a node per call, and the one that sees {@code n} as the
 	 * constant {@code 2} gives it a primitive parameter, so it is refused with HAS_PRIMITIVE_PARAMETERS and the check isn't run on it. This
-	 * fixture no longer reaches the single-call-site path of #1225; the {@code Phi} and {@code Return} siblings still cover theirs. TODO:
-	 * Restore it with a fixture that reaches that path (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1343).
+	 * fixture no longer reaches the single-call-site path of #1225; the {@code Phi} and {@code Return} siblings still cover theirs.
+	 * {@link #testShapeValueAcrossBoundaryUnmodeledArgumentChain()} covers it.
 	 */
 	@Test
 	public void testShapeValueAcrossBoundaryUnmodeledArgument() throws Exception {
@@ -17004,6 +17004,20 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 */
 	@Test
 	public void testShapeValueAcrossBoundaryUnmodeledArgumentReturn() throws Exception {
+		assertPassesShapeValueAcrossBoundary(this.getFunctions(), "reshape_to");
+	}
+
+	/**
+	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1225's single-node path, which
+	 * {@link #testShapeValueAcrossBoundaryUnmodeledArgument()} no longer reaches
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1343). {@code forward} is called with {@code 2} and with
+	 * {@code tf.shape(c)[0]}, a tensor whose points-to set is empty, and passes either through {@code mid} to {@code reshape_to}. The
+	 * engine keeps {@code mid} apart per call but merges both into {@code reshape_to}'s one node, which sees only the constant. Walking
+	 * that node's call sites finds the {@code mid} node whose {@code n} has no abstract value, so {@code n} is still a source, and
+	 * {@code reshape_to} is refused.
+	 */
+	@Test
+	public void testShapeValueAcrossBoundaryUnmodeledArgumentChain() throws Exception {
 		assertPassesShapeValueAcrossBoundary(this.getFunctions(), "reshape_to");
 	}
 
