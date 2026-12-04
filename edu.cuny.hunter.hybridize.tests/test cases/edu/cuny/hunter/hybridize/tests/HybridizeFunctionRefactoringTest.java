@@ -9440,6 +9440,34 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertTrue(function.getHasTensorParameter());
 	}
 
+	/**
+	 * A function receiving a {@code tf.while_loop}'s whole result (wala/ML#1379). The summary returns a new list of the loop variables'
+	 * last values, with the positions the call's loop variables have, rather than the caller's {@code loop_vars} list itself. That list is
+	 * one a TensorFlow node allocates, which is the #1012 case, but the analysis models its length and elements, so {@code rs} reduces as
+	 * an ordinary two-position container rather than declining.
+	 */
+	@Test
+	public void testWhileLoopResultParameter() throws Exception {
+		Function function = findFunction(this.getFunctions(), "g");
+
+		List<Parameter> parameters = function.getParameters();
+		assertEquals(1, parameters.size());
+		Parameter rs = parameters.get(0);
+		assertEquals("rs", rs.getName());
+
+		assertTrue("The loop's result is a list a TensorFlow node allocates, not the caller's `loop_vars` (wala/ML#1379).",
+				rs.receivesLibraryContainer());
+		assertEquals(TRUE, rs.isTensorContainer());
+		assertNotNull("The result's length and elements are modeled, so its element types are surfaced.", rs.getContainerElementTypes());
+		assertEquals("The result has the call's two loop-variable positions.", 2, rs.getContainerElementTypes().size());
+
+		InferenceResult result = function.inferInputSignature();
+		assertTrue("The result reduces as an ordinary container rather than declining (#1012).", result.signature().isPresent());
+		assertEquals("[[tf.TensorSpec(shape=(), dtype=tf.int32), tf.TensorSpec(shape=(2, 3), dtype=tf.float32)]]",
+				result.signature().get().toTensorSpecList("tf."));
+		assertTrue("A reduced container parameter is not a blocking parameter.", function.getBlockingParameterReasons().isEmpty());
+	}
+
 	@Test
 	public void testDynamicPartition() throws Exception {
 		Set<Function> functions = this.getFunctions();
@@ -16941,13 +16969,20 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	/**
 	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1225: a parameter that looks as though only Python scalars
 	 * reach it, because a call passes it a value the engine doesn't model, is still a source. {@code forward} is called with {@code 2} and
-	 * with {@code tf.shape(c)[0]}, a tensor whose points-to set is empty, and passes either to {@code reshape_to} from one call site, so
-	 * {@code reshape_to}'s one node sees only the constant. The second call's reshape gets its leading dimension from a tensor value that
-	 * doesn't cross, so {@code reshape_to} is refused.
+	 * with {@code tf.shape(c)[0]}, a tensor whose points-to set is empty, and passes either to {@code reshape_to} from one call site.
+	 * Through Ariadne 0.52.122, {@code reshape_to} had one node, which saw only the constant, and was refused with
+	 * PASSES_SHAPE_VALUE_ACROSS_BOUNDARY. From 0.52.123, {@code reshape_to} has a node per call, and the one that sees {@code n} as the
+	 * constant {@code 2} gives it a primitive parameter, so it is refused with HAS_PRIMITIVE_PARAMETERS and the check isn't run on it. This
+	 * fixture no longer reaches the single-call-site path of #1225; the {@code Phi} and {@code Return} siblings still cover theirs. TODO:
+	 * Restore it with a fixture that reaches that path (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1343).
 	 */
 	@Test
 	public void testShapeValueAcrossBoundaryUnmodeledArgument() throws Exception {
-		assertPassesShapeValueAcrossBoundary(this.getFunctions(), "reshape_to");
+		Function reshapeTo = findFunction(this.getFunctions(), "reshape_to");
+		assertTrue("`reshape_to` has a primitive parameter.", reshapeTo.getHasPrimitiveParameter());
+		assertNotNull("`reshape_to` fails HAS_PRIMITIVE_PARAMETERS.", reshapeTo.getEntryMatchingFailure(HAS_PRIMITIVE_PARAMETERS));
+		assertNull("`reshape_to` must not pass a precondition.", reshapeTo.getPassingPrecondition());
+		assertNull("The check isn't run on `reshape_to`.", reshapeTo.getPassesShapeValueAcrossBoundary());
 	}
 
 	/**
@@ -18113,10 +18148,12 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 				leakOuter.getInferredInputSignatureAbsenceReason());
 
 		// The guarded call reaches `leak_inner` with `None`, which a specification rejects with `ValueError` instead of the declared
-		// `TypeError`, so the specification is withheld (https://github.com/wala/ML/issues/1040).
+		// `TypeError`, so the specification is withheld (https://github.com/wala/ML/issues/1040). Through Ariadne 0.52.122 the reason was
+		// RECEIVES_NONE; from 0.52.123 the `None` is seen as the guarded call's, so the reason names the exception change.
 		Function leakInner = findFunction(functions, "leak_inner");
 		assertEquals("A `None` forwarded from a declared failure one level up withholds the specification.",
-				Optional.of(InferenceResult.AbsenceReason.RECEIVES_NONE), leakInner.getInferredInputSignatureAbsenceReason());
+				Optional.of(InferenceResult.AbsenceReason.WITHHELD_DECLARED_FAILURE_EXCEPTION),
+				leakInner.getInferredInputSignatureAbsenceReason());
 
 		// FIXME: No sidecar entry can address `batch["x"]`, so the loaded call contributes nothing and the pinned signature, from the
 		// concrete call alone, is known wrong
