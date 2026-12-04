@@ -308,9 +308,9 @@ class TensorIterationAnalysis {
 	 * the engine made while lowering a {@code for} loop or a comprehension to the iteration protocol is skipped too, since it is not a call
 	 * of the builtin in the source.
 	 * <p>
-	 * TODO: The engine has no summary for {@code tuple}, {@code min}, {@code max}, {@code any} or {@code all}, so a call to one has no
-	 * target, and this doesn't fire for it: https://github.com/wala/ML/issues/1129. Once the engine summarizes them, it fires with no
-	 * change here.
+	 * TODO: The engine has no summary for {@code tuple}, {@code any} or {@code all}, so a call to one has no target, and this doesn't fire
+	 * for it: https://github.com/wala/ML/issues/1129. Once the engine summarizes them, it fires with no change here, as it did for
+	 * {@code min} and {@code max}.
 	 *
 	 * @param node The call-graph node whose body holds {@code invoke}.
 	 * @param invoke The call.
