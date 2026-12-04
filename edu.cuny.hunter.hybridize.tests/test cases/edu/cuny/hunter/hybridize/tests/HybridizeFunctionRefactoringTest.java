@@ -17012,12 +17012,28 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * {@link #testShapeValueAcrossBoundaryUnmodeledArgument()} no longer reaches
 	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1343). {@code forward} is called with {@code 2} and with
 	 * {@code tf.shape(c)[0]}, a tensor whose points-to set is empty, and passes either through {@code mid} to {@code reshape_to}. The
-	 * engine keeps {@code mid} apart per call but merges both into {@code reshape_to}'s one node, which sees only the constant. Walking
-	 * that node's call sites finds the {@code mid} node whose {@code n} has no abstract value, so {@code n} is still a source, and
-	 * {@code reshape_to} is refused.
+	 * engine keeps {@code mid} apart per call but merges both calls into {@code reshape_to}'s one node, which sees only the constant: a
+	 * chain this deep is past the calling contexts it keeps apart (https://github.com/wala/ML/issues/1318). Walking that node's call sites
+	 * finds the {@code mid} node whose {@code n} has no abstract value, so {@code n} is still a source, and {@code reshape_to} is refused.
+	 * Once the engine keeps {@code reshape_to} apart per call too, this fixture no longer reaches the path and needs revisiting.
 	 */
 	@Test
 	public void testShapeValueAcrossBoundaryUnmodeledArgumentChain() throws Exception {
+		assertPassesShapeValueAcrossBoundary(this.getFunctions(), "reshape_to");
+	}
+
+	/**
+	 * Pins the recursive part of https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1225's single-node path
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1343). As in
+	 * {@link #testShapeValueAcrossBoundaryUnmodeledArgumentChain()}, but one call deeper: {@code forward} passes {@code 2} or
+	 * {@code tf.shape(c)[0]} through {@code mid} and {@code inner} to {@code reshape_to}. The engine keeps {@code mid} apart per call but
+	 * merges both calls into {@code inner}'s one node and {@code reshape_to}'s one node (https://github.com/wala/ML/issues/1318), so both
+	 * see only the constant. Walking {@code reshape_to}'s call sites reaches {@code inner}'s {@code n}, a parameter whose points-to set
+	 * holds the constant, and only following it to {@code inner}'s callers finds the {@code mid} node whose {@code n} has no abstract
+	 * value, so {@code reshape_to} is refused. Once the engine keeps these calls apart, this fixture needs revisiting.
+	 */
+	@Test
+	public void testShapeValueAcrossBoundaryUnmodeledArgumentChainDeep() throws Exception {
 		assertPassesShapeValueAcrossBoundary(this.getFunctions(), "reshape_to");
 	}
 
