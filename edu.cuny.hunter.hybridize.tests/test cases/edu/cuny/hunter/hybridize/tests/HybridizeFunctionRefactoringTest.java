@@ -16974,7 +16974,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * PASSES_SHAPE_VALUE_ACROSS_BOUNDARY. From 0.52.123, {@code reshape_to} has a node per call, and the one that sees {@code n} as the
 	 * constant {@code 2} gives it a primitive parameter, so it is refused with HAS_PRIMITIVE_PARAMETERS and the check isn't run on it. This
 	 * fixture no longer reaches the single-call-site path of #1225; the {@code Phi} and {@code Return} siblings still cover theirs.
-	 * {@link #testShapeValueAcrossBoundaryUnmodeledArgumentChain()} covers it.
+	 * {@link #testShapeValueAcrossBoundaryUnmodeledArgumentChain()} covers it, and
+	 * {@link #testShapeValueAcrossBoundaryUnmodeledArgumentChainDeep()} covers its recursion through a forwarded parameter.
 	 */
 	@Test
 	public void testShapeValueAcrossBoundaryUnmodeledArgument() throws Exception {
