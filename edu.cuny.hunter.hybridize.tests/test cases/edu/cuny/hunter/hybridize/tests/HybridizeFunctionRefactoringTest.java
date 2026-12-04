@@ -15784,9 +15784,20 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertNotNull("`reversed_param` fails with HAS_TENSOR_PARAMETER_ITERATION.", reversedParam.getStatus()
 				.getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_TENSOR_PARAMETER_ITERATION.getCode()));
 
+		// Since Ariadne 0.52.124, `min` and `max` have summaries, so a call with a sole argument has a target and its iteration is seen
+		// (https://github.com/wala/ML/issues/1129).
+		for (String identifier : List.of("min_param", "max_param")) {
+			Function function = getFunction(identifier);
+			assertTrue("`" + identifier + "` iterates its tensor parameter through a builtin that iterates it.",
+					function.getHasTensorParameterIteration());
+			assertNull("`" + identifier + "` must not pass a precondition.", function.getPassingPrecondition());
+			assertNotNull("`" + identifier + "` fails with HAS_TENSOR_PARAMETER_ITERATION.", function.getStatus()
+					.getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_TENSOR_PARAMETER_ITERATION.getCode()));
+		}
+
 		// TODO: Expect HAS_TENSOR_PARAMETER_ITERATION once the engine summarizes these builtins, so that their calls have targets:
 		// https://github.com/wala/ML/issues/1129.
-		for (String identifier : List.of("tuple_param", "min_param", "max_param", "any_param", "all_param"))
+		for (String identifier : List.of("tuple_param", "any_param", "all_param"))
 			assertFalse("`" + identifier + "`'s builtin call has no target yet, so its iteration is not seen.",
 					getFunction(identifier).getHasTensorParameterIteration());
 
