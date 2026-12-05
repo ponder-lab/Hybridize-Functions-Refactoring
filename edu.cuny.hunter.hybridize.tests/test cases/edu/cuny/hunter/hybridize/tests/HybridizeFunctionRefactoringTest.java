@@ -12374,6 +12374,49 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * An already-hybrid function reached through {@code tf.distribute.Strategy.run} gets no {@code input_signature} added to its decorator
+	 * (#928). That path calls a clone of the function, decorator arguments included, with its arguments and keyword arguments as two
+	 * values, so any signature raises on arity. Adding the signature is the only change reconfiguration makes, so the function is declined
+	 * with {@link PreconditionFailure#IS_REPLICA_INVOKED}, where a function that is not yet hybrid keeps its conversion with the signature
+	 * withheld ({@link #testReplicaInvokedSignature()}). A method passed bound is reached through the trampoline that binds its receiver,
+	 * and counts as replica-invoked either way.
+	 *
+	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/928">Issue 928</a>
+	 */
+	@Test
+	public void testReplicaInvokedReconfigure() throws Exception {
+		this.setInferInputSignatures(true);
+
+		// A method passed bound, as `self.eval_step`, and a function passed by name.
+		for (String name : new String[] { "Trainer.eval_step", "step" }) {
+			Function f = getFunction(name);
+			assertTrue(name + " is already hybrid.", f.isHybrid());
+			assertTrue(name + " is reached through the replica dispatch.", TRUE.equals(f.getReplicaInvoked()));
+			assertFalse(name + " is not reconfigured.", f.getTransformations().contains(Transformation.RECONFIGURE));
+			assertNotNull(name + " is declined for the replica dispatch.",
+					f.getStatus().getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.IS_REPLICA_INVOKED.getCode()));
+			assertNull(name + " is not reported as already optimal, since a signature was withheld from it.",
+					f.getStatus().getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_NO_PRIMITIVE_PARAMETERS.getCode()));
+		}
+
+		// A method that is not yet hybrid, passed bound, is reached through the trampoline that binds its receiver. It keeps its conversion
+		// with the signature withheld, as a function passed by name does.
+		Function train = getFunction("Trainer.train_step");
+		assertTrue("`Trainer.train_step` is reached through the replica dispatch.", TRUE.equals(train.getReplicaInvoked()));
+		assertTrue("`Trainer.train_step` is still converted.", train.getTransformations().contains(Transformation.CONVERT_TO_HYBRID));
+		assertEquals("Its signature is withheld for the replica dispatch.",
+				Optional.of(InferenceResult.AbsenceReason.WITHHELD_REPLICA_INVOKED), train.getInferredInputSignatureAbsenceReason());
+
+		// Control: the same body called directly is reconfigured, so the decline is scoped to the replica-invoked functions.
+		Function direct = getFunction("direct_step");
+		assertFalse("`direct_step` is called directly.", TRUE.equals(direct.getReplicaInvoked()));
+		assertTrue("`direct_step` is reconfigured with its inferred signature.",
+				direct.getTransformations().contains(Transformation.RECONFIGURE));
+		assertNull("`direct_step` is not declined for the replica dispatch.",
+				direct.getStatus().getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.IS_REPLICA_INVOKED.getCode()));
+	}
+
+	/**
 	 * Pins today's behavior for a function returning a {@code tf.Operation} (#929). TensorFlow accepts only Tensors, ExtensionTypes, or
 	 * {@code None} as the return of a traced function, so the decorator raises whatever signature accompanies it. The conversion itself is
 	 * therefore unsound, which makes this a decline rather than a withholding: there is no decoration of this function that works.

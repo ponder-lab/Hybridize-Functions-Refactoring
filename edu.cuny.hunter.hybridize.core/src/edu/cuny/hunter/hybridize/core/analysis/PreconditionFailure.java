@@ -502,7 +502,19 @@ public enum PreconditionFailure {
 	 *
 	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1293">Issue 1293</a>
 	 */
-	RETURNS_TENSOR_SHAPE(48);
+	RETURNS_TENSOR_SHAPE(48),
+
+	/**
+	 * The function is already hybrid and is reached through {@code tf.distribute.Strategy.run}. That call path rewraps the function as a
+	 * clone that keeps its decorator's arguments and calls the clone with the arguments and keyword arguments as two values, so a signature
+	 * in the decorator binds to those two values instead of the function's own parameters, and the function raises on arity before any
+	 * argument is examined. Writing the inferred signature into the decorator, whether added or in place of a supplied one, is the only
+	 * change reconfiguration makes, so the function is declined rather than reconfigured. A function that is not yet hybrid is converted
+	 * with a bare decorator instead, its signature withheld as {@link InferenceResult.AbsenceReason#WITHHELD_REPLICA_INVOKED}.
+	 *
+	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/928">Issue 928</a>
+	 */
+	IS_REPLICA_INVOKED(49);
 
 	static {
 		// check that the codes are unique.
