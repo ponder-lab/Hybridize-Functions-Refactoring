@@ -122,6 +122,7 @@ import com.ibm.wala.cast.ipa.callgraph.AstGlobalPointerKey;
 import com.ibm.wala.cast.ipa.callgraph.ScopeMappingInstanceKeys.ScopeMappingInstanceKey;
 import com.ibm.wala.cast.loader.AstMethod;
 import com.ibm.wala.cast.python.ipa.callgraph.PythonSSAPropagationCallGraphBuilder;
+import com.ibm.wala.cast.python.ipa.summaries.PythonInstanceMethodTrampoline;
 import com.ibm.wala.cast.python.loader.IPythonClass;
 import com.ibm.wala.cast.python.ml.analysis.AppliedDTypeCoercion;
 import com.ibm.wala.cast.python.ml.analysis.AppliedDTypeCoercion.Resolution;
@@ -2062,10 +2063,16 @@ public class Function {
 						// 1000), so a signature written into that decorator would change nothing that runs; it is reported, not edited.
 						boolean boundCustomGradient = this.getInferInputSignatures() && this.isBoundCustomGradientMethod();
 
+						// A function reached through `tf.distribute.Strategy.run` raises on arity under any signature in its decorator,
+						// since that path calls a clone of the function, decorator arguments included, with its arguments and keyword
+						// arguments as two values (issue 928). The conversion path withholds the signature and keeps a bare decorator;
+						// here the decorator already exists, so writing the signature is the only change, and it is reported instead.
+						boolean replicaInvoked = this.getInferInputSignatures() && TRUE.equals(this.getReplicaInvoked());
+
 						// The reconfiguration gates minus the axis check, so the blocked case below can tell "the axis was the sole
 						// blocker" (code 18 reports alone) from "reconfiguration was never otherwise viable" (the pre-inference
 						// terminal applies); see issue 865.
-						boolean reconfigureOtherwiseViable = !boundCustomGradient && this.getInferInputSignatures()
+						boolean reconfigureOtherwiseViable = !boundCustomGradient && !replicaInvoked && this.getInferInputSignatures()
 								&& this.getHasPythonSideEffects() != null && !this.getHasPythonSideEffects() && this.isRecursive() != null
 								&& !this.isRecursive() && this.canEmitInferredInputSignature();
 
@@ -2116,6 +2123,12 @@ public class Function {
 								this.addFailure(PreconditionFailure.IS_BOUND_CUSTOM_GRADIENT_METHOD,
 										"This hybrid tf.custom_gradient method has a bound self or cls argument, which tf.function "
 												+ "fails with in either decorator order, so its decorator is not reconfigured.");
+							else if (replicaInvoked)
+								// Not already optimal: a signature may have been inferred, and it is the distribution strategy's call
+								// path, not the function, that makes it unwritable (issue 928).
+								this.addFailure(PreconditionFailure.IS_REPLICA_INVOKED,
+										"This hybrid function is invoked through a distribution strategy, which does not preserve its "
+												+ "declared argument structure, so no input signature is added to its decorator.");
 							else if (this.getInferInputSignatures() && this.getHasPythonSideEffects() != null
 									&& !this.getHasPythonSideEffects() && this.isRecursive() != null && !this.isRecursive()
 									&& !this.canEmitInferredInputSignature() && this.inferInputSignature().signature().isPresent())
@@ -2762,7 +2775,8 @@ public class Function {
 	 * {@link #getReplicaInvoked()}. That call path does not preserve the declared argument structure: a single structured parameter arrives
 	 * as separate positional arguments, so an emitted signature describes a calling convention that will not be used and the function
 	 * raises on arity before any argument is examined. A direct call to the same function with the same signature succeeds, so this is a
-	 * property of the caller rather than of the specification.
+	 * property of the caller rather than of the specification. A method passed bound is reached through the instance-method trampoline that
+	 * binds its receiver, so the trampoline's callers count as the method's.
 	 *
 	 * @param callGraph The call graph, queried in the caller direction.
 	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/928">Issue 928</a>
@@ -2794,13 +2808,33 @@ public class Function {
 		}
 
 		for (CGNode node : nodes)
-			for (CGNode predecessor : Iterator2Iterable.make(callGraph.getPredNodes(node)))
-				if (DISTRIBUTE_RUN_CLASS_NAME.equals(predecessor.getMethod().getDeclaringClass().getName().toString())) {
+			for (CGNode predecessor : Iterator2Iterable.make(callGraph.getPredNodes(node))) {
+				if (isReplicaDispatch(predecessor)) {
 					this.replicaInvoked = TRUE;
 					return;
 				}
 
+				// A method passed bound, as in `strategy.run(self.step, ...)`, is called by the instance-method trampoline the engine
+				// interposes to bind its receiver, and the dispatch calls the trampoline.
+				if (predecessor.getMethod().getDeclaringClass() instanceof PythonInstanceMethodTrampoline)
+					for (CGNode caller : Iterator2Iterable.make(callGraph.getPredNodes(predecessor)))
+						if (isReplicaDispatch(caller)) {
+							this.replicaInvoked = TRUE;
+							return;
+						}
+			}
+
 		this.replicaInvoked = FALSE;
+	}
+
+	/**
+	 * True iff {@code node} is the engine's model of {@code tf.distribute.Strategy.run}.
+	 *
+	 * @param node The call-graph node to check.
+	 * @return True iff {@code node} is the replica dispatch.
+	 */
+	private static boolean isReplicaDispatch(CGNode node) {
+		return DISTRIBUTE_RUN_CLASS_NAME.equals(node.getMethod().getDeclaringClass().getName().toString());
 	}
 
 	/**
