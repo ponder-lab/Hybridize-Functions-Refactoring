@@ -1,18 +1,28 @@
 package edu.cuny.hunter.hybridize.core.analysis;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
+import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import com.ibm.wala.cast.ir.ssa.EachElementGetInstruction;
 import com.ibm.wala.cast.python.ipa.callgraph.PythonSSAPropagationCallGraphBuilder;
 import com.ibm.wala.cast.python.ml.analysis.TensorTypeAnalysis;
 import com.ibm.wala.cast.python.ml.client.TensorFlowApis;
+import com.ibm.wala.cast.python.ml.types.TensorOrigin;
+import com.ibm.wala.cast.python.ssa.IterationSites;
 import com.ibm.wala.cast.python.ssa.PythonInvokeInstruction;
+import com.ibm.wala.cast.python.ssa.PythonInvokeInstruction.IterationSource;
 import com.ibm.wala.cast.python.ssa.PythonPropertyRead;
 import com.ibm.wala.cast.python.ssa.PythonPropertyWrite;
+import com.ibm.wala.cast.python.types.PythonTypes;
 import com.ibm.wala.ipa.callgraph.CGNode;
 import com.ibm.wala.ipa.callgraph.CallGraph;
 import com.ibm.wala.ipa.callgraph.propagation.InstanceKey;
@@ -20,7 +30,10 @@ import com.ibm.wala.ipa.callgraph.propagation.PointerAnalysis;
 import com.ibm.wala.ipa.callgraph.propagation.PointerKey;
 import com.ibm.wala.ssa.DefUse;
 import com.ibm.wala.ssa.IR;
+import com.ibm.wala.ssa.ISSABasicBlock;
+import com.ibm.wala.ssa.SSACFG;
 import com.ibm.wala.ssa.SSAInstruction;
+import com.ibm.wala.util.graph.dominators.Dominators;
 
 /**
  * The analysis behind two preconditions on how a function's body uses a parameter-derived, tensor-typed value: whether it iterates the
@@ -62,11 +75,21 @@ import com.ibm.wala.ssa.SSAInstruction;
  * a symbolic tensor, so tracing raises a {@code TypeError}. The engine names the API a call invokes ({@link TensorFlowApis}), so an alias
  * of {@code tf.constant} is seen, and a program function named like it is not. The scan is body-local, like the other two: a parameter
  * passed to a helper that gives it to {@code tf.constant} is not seen.
+ * <p>
+ * A fourth check narrows the {@code tf.range} exemption (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1350). A
+ * {@code for} that AutoGraph stages as a {@code tf.while_loop}, one over a {@code tf.range} or over a tensor, traces its body once, in the
+ * loop's own graph. A tensor the body appends to a Python list defined before the loop stays in that graph, so a read of the list after the
+ * loop raises an {@code InaccessibleTensorError} when the list reaches an operation such as {@code tf.stack}, or sees one element where
+ * eagerly there are as many as the loop ran. It is not parameter-seeded: the loop is found from the engine's record of the {@code for}
+ * statements it lowered ({@link IterationSites}), and its body from the natural loops of the control-flow graph.
  */
 class TensorIterationAnalysis {
 
 	/** The (node, value number) index of the tensor-type analysis, shared across functions. */
 	private final TensorTypeIndex tensorTypeIndex;
+
+	/** The producing-library origins of each tensor-typed pointer key, which tell a NumPy array from a tensor. */
+	private final Map<PointerKey, Set<TensorOrigin>> tensorTypedKeys;
 
 	/** The pointer analysis, used to resolve the iterated value's producing callee for the {@code tf.range} exemption. */
 	private final PointerAnalysis<InstanceKey> pointerAnalysis;
@@ -77,11 +100,13 @@ class TensorIterationAnalysis {
 	/** The call-graph builder, which the engine asks to name the TensorFlow API a call invokes. */
 	private final PythonSSAPropagationCallGraphBuilder builder;
 
-	TensorIterationAnalysis(PythonSSAPropagationCallGraphBuilder builder, TensorTypeAnalysis tensorTypeAnalysis) {
+	TensorIterationAnalysis(PythonSSAPropagationCallGraphBuilder builder, TensorTypeAnalysis tensorTypeAnalysis,
+			Map<PointerKey, Set<TensorOrigin>> tensorTypedKeys) {
 		this.builder = builder;
 		this.callGraph = builder.getCallGraph();
 		this.pointerAnalysis = builder.getPointerAnalysis();
 		this.tensorTypeIndex = TensorTypeIndex.of(tensorTypeAnalysis);
+		this.tensorTypedKeys = tensorTypedKeys;
 	}
 
 	/**
@@ -189,6 +214,190 @@ class TensorIterationAnalysis {
 			return true;
 
 		return invoke.getKeywords().contains(CONSTANT_VALUE_KEYWORD) && invoke.getUse(CONSTANT_VALUE_KEYWORD) == value;
+	}
+
+	/** The {@code list} methods that add to the list in place, so that a call in a staged loop leaves the loop's tensors in it. */
+	private static final Set<String> LIST_ADDING_METHOD_NAMES = Set.of("append", "extend");
+
+	/**
+	 * True iff {@code node}'s body has a {@code for} statement that AutoGraph stages as a {@code tf.while_loop}, whose body appends to, or
+	 * extends, a Python list defined before the loop, and reads the list after the loop (issue 1350). The list is the receiver's SSA value,
+	 * so a read through another variable bound to it, or through a container holding it, is not seen. Nor is an append in a function the
+	 * loop calls. A read is after the loop when a path leaves the loop and reaches it without passing the list's definition, so a read in a
+	 * later iteration of an enclosing loop counts, and one of a list the enclosing loop makes afresh does not. A list the loop makes afresh
+	 * on each iteration is not one defined before it: AutoGraph carries it as a loop variable, which a read after the loop may use.
+	 *
+	 * @param node The call-graph node to scan.
+	 * @return True iff a list the body of a staged loop adds to is read after the loop.
+	 */
+	boolean readsListAppendedInTensorLoop(CGNode node) {
+		IR ir = node.getIR();
+
+		if (ir == null)
+			return false;
+
+		// The element gets of each `for` statement, by the loop's `iter` call. A comprehension's loop is not staged.
+		IterationSites sites = new IterationSites(ir);
+		Map<PythonInvokeInstruction, List<EachElementGetInstruction>> loops = new HashMap<>();
+
+		for (SSAInstruction instruction : ir.getInstructions())
+			if (instruction instanceof EachElementGetInstruction get && sites.getIterationSource(get) == IterationSource.FOR_STATEMENT)
+				loops.computeIfAbsent(sites.getIteratorCall(get), call -> new ArrayList<>()).add(get);
+
+		if (loops.isEmpty())
+			return false;
+
+		DefUse defUse = node.getDU();
+		SSACFG cfg = ir.getControlFlowGraph();
+		Dominators<ISSABasicBlock> dominators = Dominators.make(cfg, cfg.entry());
+
+		for (Map.Entry<PythonInvokeInstruction, List<EachElementGetInstruction>> loop : loops.entrySet()) {
+			if (!this.stagesToWhileLoop(node, sites.getIterable(loop.getValue().get(0)), defUse))
+				continue;
+
+			Set<ISSABasicBlock> body = loopBody(ir, dominators, loop.getKey(), loop.getValue());
+
+			for (SSAInstruction instruction : ir.getInstructions()) {
+				if (!(instruction instanceof PythonInvokeInstruction invoke) || !body.contains(ir.getBasicBlockForInstruction(invoke)))
+					continue;
+
+				int list = this.listAddedTo(node, invoke, defUse);
+
+				if (list == -1)
+					continue;
+
+				// A list the loop makes afresh on each iteration is no list defined before the loop.
+				SSAInstruction definition = defUse.getDef(list);
+				ISSABasicBlock definitionBlock = definition == null ? null : ir.getBasicBlockForInstruction(definition);
+
+				if (definitionBlock != null && body.contains(definitionBlock))
+					continue;
+
+				if (isReadAfter(ir, defUse, list, body, definitionBlock))
+					return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * True iff a {@code for} over {@code iterable} is one AutoGraph stages as a {@code tf.while_loop}: the iterable is a {@code tf.range}
+	 * result, or the tensor-type analysis types it as a tensor that is no Python collection and no NumPy array. A loop over a Python
+	 * collection or a NumPy array runs in Python during tracing, so each iteration is traced in the function's own graph.
+	 */
+	private boolean stagesToWhileLoop(CGNode node, int iterable, DefUse defUse) {
+		if (iterable == -1)
+			return false;
+
+		if (this.isRangeResult(node, iterable, defUse))
+			return true;
+
+		if (!this.isTensorTyped(node, iterable) || this.pointsToContainer(node, iterable))
+			return false;
+
+		Set<TensorOrigin> origins = this.tensorTypedKeys.get(this.pointerAnalysis.getHeapModel().getPointerKeyForLocal(node, iterable));
+		return origins == null || !Util.producerOrigins(origins).equals(EnumSet.of(TensorOrigin.NUMPY));
+	}
+
+	/**
+	 * The list {@code invoke} adds to in place, by one of {@link #LIST_ADDING_METHOD_NAMES}, or {@code -1} if it adds to none. The engine
+	 * lowers a method call to a read of the method from the receiver, whose result the call invokes.
+	 */
+	private int listAddedTo(CGNode node, PythonInvokeInstruction invoke, DefUse defUse) {
+		if (!(defUse.getDef(invoke.getUse(0)) instanceof PythonPropertyRead read) || read.isSubscript())
+			return -1;
+
+		String member = Util.resolveStringConstant(node, read.getMemberRef(), this.pointerAnalysis);
+
+		if (member == null || !LIST_ADDING_METHOD_NAMES.contains(member))
+			return -1;
+
+		int receiver = read.getObjectRef();
+		PointerKey pointerKey = this.pointerAnalysis.getHeapModel().getPointerKeyForLocal(node, receiver);
+
+		for (InstanceKey instanceKey : this.pointerAnalysis.getPointsToSet(pointerKey))
+			if (instanceKey.concreteType().getReference().equals(PythonTypes.list))
+				return receiver;
+
+		return -1;
+	}
+
+	/**
+	 * The blocks of the loop stepped by {@code gets}, whose {@code iter} call is {@code iteratorCall}: the union of the natural loops of
+	 * the back edges whose loop holds one of the gets and not the {@code iter} call, which runs once before the loop.
+	 */
+	private static Set<ISSABasicBlock> loopBody(IR ir, Dominators<ISSABasicBlock> dominators, PythonInvokeInstruction iteratorCall,
+			List<EachElementGetInstruction> gets) {
+		SSACFG cfg = ir.getControlFlowGraph();
+		ISSABasicBlock entry = ir.getBasicBlockForInstruction(iteratorCall);
+		Set<ISSABasicBlock> getBlocks = new HashSet<>();
+
+		for (EachElementGetInstruction get : gets)
+			getBlocks.add(ir.getBasicBlockForInstruction(get));
+
+		Set<ISSABasicBlock> body = new HashSet<>();
+
+		for (ISSABasicBlock latch : cfg)
+			for (Iterator<ISSABasicBlock> successors = cfg.getSuccNodes(latch); successors.hasNext();) {
+				ISSABasicBlock header = successors.next();
+
+				// A back edge is one to a block dominating its source.
+				if (!dominators.isDominatedBy(latch, header))
+					continue;
+
+				Set<ISSABasicBlock> naturalLoop = naturalLoop(cfg, header, latch);
+
+				if (!naturalLoop.contains(entry) && !Collections.disjoint(naturalLoop, getBlocks))
+					body.addAll(naturalLoop);
+			}
+
+		return body;
+	}
+
+	/** The natural loop of the back edge from {@code latch} to {@code header}: the header and the blocks reaching the latch without it. */
+	private static Set<ISSABasicBlock> naturalLoop(SSACFG cfg, ISSABasicBlock header, ISSABasicBlock latch) {
+		Set<ISSABasicBlock> loop = new HashSet<>();
+		Deque<ISSABasicBlock> worklist = new ArrayDeque<>();
+		loop.add(header);
+
+		if (loop.add(latch))
+			worklist.push(latch);
+
+		while (!worklist.isEmpty())
+			for (Iterator<ISSABasicBlock> predecessors = cfg.getPredNodes(worklist.pop()); predecessors.hasNext();) {
+				ISSABasicBlock predecessor = predecessors.next();
+
+				if (loop.add(predecessor))
+					worklist.push(predecessor);
+			}
+
+		return loop;
+	}
+
+	/**
+	 * True iff {@code list} is used outside {@code body} at a block that a path leaving {@code body} reaches without passing
+	 * {@code definitionBlock}, the list's definition ({@code null} for a parameter). A phi instruction merging the list there counts as a
+	 * use.
+	 */
+	private static boolean isReadAfter(IR ir, DefUse defUse, int list, Set<ISSABasicBlock> body, ISSABasicBlock definitionBlock) {
+		SSACFG cfg = ir.getControlFlowGraph();
+		Set<ISSABasicBlock> after = new HashSet<>();
+		Deque<ISSABasicBlock> worklist = new ArrayDeque<>(body);
+
+		while (!worklist.isEmpty())
+			for (Iterator<ISSABasicBlock> successors = cfg.getSuccNodes(worklist.pop()); successors.hasNext();) {
+				ISSABasicBlock successor = successors.next();
+
+				if (!body.contains(successor) && !successor.equals(definitionBlock) && after.add(successor))
+					worklist.push(successor);
+			}
+
+		for (Iterator<SSAInstruction> uses = defUse.getUses(list); uses.hasNext();)
+			if (after.contains(ir.getBasicBlockForInstruction(uses.next())))
+				return true;
+
+		return false;
 	}
 
 	/**
