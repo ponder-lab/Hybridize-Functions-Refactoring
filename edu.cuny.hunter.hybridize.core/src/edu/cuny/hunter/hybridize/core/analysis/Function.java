@@ -1287,6 +1287,13 @@ public class Function {
 	private Boolean hasTensorParameterConstant;
 
 	/**
+	 * True iff this {@link Function}'s body appends to a Python list in a loop AutoGraph stages as a {@code tf.while_loop}, and reads the
+	 * list after the loop, which reaches into the loop's graph once traced. {@code null} when it could not be determined (no call-graph
+	 * node), in which case the precondition does not block. See https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1350.
+	 */
+	private Boolean readsListAppendedInTensorLoop;
+
+	/**
 	 * This {@link Function}'s call-graph nodes reached only from expected-failure call sites (a call inside {@code assertRaises} or
 	 * {@code pytest.raises}), whose evidence a specification must not be derived from (#888). Empty when none is, when the question was not
 	 * asked, or when every node is guarded, in which case nothing is excluded: a function called only from expected-failure tests would
@@ -1750,6 +1757,14 @@ public class Function {
 								this.addFailure(PreconditionFailure.HAS_TENSOR_PARAMETER_CONSTANT,
 										"Can't hybridize a function that passes one of its tensor arguments to tf.constant; "
 												+ "tracing makes the argument symbolic, which tf.constant rejects.");
+							else if (TRUE.equals(this.getReadsListAppendedInTensorLoop()))
+								// Appends to a Python list in a loop AutoGraph stages as a tf.while_loop and reads the list after the loop,
+								// which reaches into the loop's graph (issue 1350). A safety failure in the same family; also precedes the
+								// benefit signal.
+								this.addFailure(PreconditionFailure.READS_LIST_APPENDED_IN_TENSOR_LOOP,
+										"Can't hybridize a function that appends to a Python list in a loop over a tensor and reads the list "
+												+ "after the loop; tracing stages the loop as a tf.while_loop, whose tensors can't be read "
+												+ "outside it.");
 							else if (this.getHasConflictingEagerDtypeCoercions() != null && this.getHasConflictingEagerDtypeCoercions())
 								// A parameter's direct consumers impose different eager-effective dtypes (issue 861, Case 1): eager
 								// execution coerces the argument differently at each op, so no single input signature preserves
@@ -3539,19 +3554,24 @@ public class Function {
 	 * for {@link #getHasTensorParameterItemAssignment()}, and whether it passes one to {@code tf.constant}, storing that for
 	 * {@link #getHasTensorParameterConstant()}. Eagerly all three work; under tracing the parameter is symbolic, and iterating it,
 	 * assigning into it, or giving it to {@code tf.constant} raises, so the conversion must be declined (issue 830, the shield the barren
-	 * verdict accidentally provided at earlier Ariadne versions; issues 1098 and 1169). When the function has no call-graph node, the
-	 * results are left undetermined, mirroring the sibling safety checks. See
+	 * verdict accidentally provided at earlier Ariadne versions; issues 1098 and 1169). It also computes whether the body appends to a
+	 * Python list in a loop AutoGraph stages as a {@code tf.while_loop} and reads the list after the loop, storing that for
+	 * {@link #getReadsListAppendedInTensorLoop()}: under tracing the appended tensors stay in the loop's graph (issue 1350). When the
+	 * function has no call-graph node, the results are left undetermined, mirroring the sibling safety checks. See
 	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/830,
-	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1098 and
-	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1169.
+	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1098,
+	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1169 and
+	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1350.
 	 *
 	 * @param callGraph The call graph, holding the function's nodes.
 	 * @param builder The call-graph builder, used to resolve the builtin a tensor is passed to and the iterated value's producer for the
 	 *        {@code tf.range} exemption, and which the engine asks to name the TensorFlow API a call invokes.
 	 * @param tensorTypeAnalysis The tensor-type analysis, whose typing gates the iterated value.
+	 * @param tensorTypedKeys The tensor-typed pointer keys mapped to their producing-library origins, which tell a NumPy array a loop
+	 *        iterates in Python from a tensor.
 	 */
 	public void computeTensorParameterIteration(CallGraph callGraph, PythonSSAPropagationCallGraphBuilder builder,
-			TensorTypeAnalysis tensorTypeAnalysis) {
+			TensorTypeAnalysis tensorTypeAnalysis, Map<PointerKey, Set<TensorOrigin>> tensorTypedKeys) {
 		Set<CGNode> nodes;
 
 		try {
@@ -3568,18 +3588,22 @@ public class Function {
 			return;
 		}
 
-		TensorIterationAnalysis analysis = new TensorIterationAnalysis(builder, tensorTypeAnalysis);
+		TensorIterationAnalysis analysis = new TensorIterationAnalysis(builder, tensorTypeAnalysis, tensorTypedKeys);
 		boolean iterates = nodes.stream().anyMatch(node -> analysis.iteratesTensorParameter(node, this.isMethod()));
 		boolean assigns = nodes.stream().anyMatch(node -> analysis.assignsIntoTensorParameter(node, this.isMethod()));
 		boolean constant = nodes.stream().anyMatch(node -> analysis.passesTensorParameterToConstant(node, this.isMethod()));
+		boolean listRead = nodes.stream().anyMatch(analysis::readsListAppendedInTensorLoop);
 
 		this.hasTensorParameterIteration = iterates;
 		this.hasTensorParameterItemAssignment = assigns;
 		this.hasTensorParameterConstant = constant;
+		this.readsListAppendedInTensorLoop = listRead;
 
 		LOG.info(this + (iterates ? " iterates a tensor parameter." : " iterates no tensor parameter."));
 		LOG.info(this + (assigns ? " assigns into a tensor parameter by index." : " assigns into no tensor parameter by index."));
 		LOG.info(this + (constant ? " passes a tensor parameter to tf.constant." : " passes no tensor parameter to tf.constant."));
+		LOG.info(this + (listRead ? " reads a list appended to in a loop over a tensor after the loop."
+				: " reads no list appended to in a loop over a tensor after the loop."));
 	}
 
 	/**
@@ -3630,6 +3654,16 @@ public class Function {
 	 */
 	public Boolean getHasTensorParameterConstant() {
 		return this.hasTensorParameterConstant;
+	}
+
+	/**
+	 * True iff this {@link Function}'s body appends to a Python list in a loop AutoGraph stages as a {@code tf.while_loop}, and reads the
+	 * list after the loop, {@code null} if undetermined.
+	 *
+	 * @return True iff a list appended to in a loop over a tensor is read after the loop, null if undetermined.
+	 */
+	public Boolean getReadsListAppendedInTensorLoop() {
+		return this.readsListAppendedInTensorLoop;
 	}
 
 	/**

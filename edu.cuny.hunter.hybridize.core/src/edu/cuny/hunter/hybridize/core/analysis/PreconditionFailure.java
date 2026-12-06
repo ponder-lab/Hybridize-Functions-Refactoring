@@ -514,7 +514,21 @@ public enum PreconditionFailure {
 	 *
 	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/928">Issue 928</a>
 	 */
-	IS_REPLICA_INVOKED(49);
+	IS_REPLICA_INVOKED(49),
+
+	/**
+	 * The function's body appends to, or extends, a Python list in a {@code for} loop that AutoGraph stages as a {@code tf.while_loop}, one
+	 * over a {@code tf.range} or over a tensor, and reads the list after the loop. Eagerly the loop runs in Python, and the list holds an
+	 * element per iteration. Under {@code tf.function}, the loop's body is traced once, in the loop's own graph, so the list holds one
+	 * tensor of that graph: an operation such as {@code tf.stack} given the list raises an {@code InaccessibleTensorError}, and a read such
+	 * as {@code len} sees one element. A loop over a Python {@code range}, a Python collection or a NumPy array is unrolled during tracing,
+	 * a list only read inside the loop stays in the loop's graph, and a list the loop makes afresh on each iteration is carried as a loop
+	 * variable, so none of these is refused. The list is followed through its own variable, so a read through another variable bound to it,
+	 * or through a container holding it, is not seen, and nor is an append in a function the loop calls.
+	 *
+	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1350">Issue 1350</a>
+	 */
+	READS_LIST_APPENDED_IN_TENSOR_LOOP(50);
 
 	static {
 		// check that the codes are unique.
