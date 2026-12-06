@@ -19452,20 +19452,21 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * appending to a Python list in a loop that AutoGraph stages as a {@code tf.while_loop}, one over a {@code tf.range} or over a tensor,
 	 * and reading the list after the loop fails with {@link PreconditionFailure#READS_LIST_APPENDED_IN_TENSOR_LOOP}. The loop's body is
 	 * traced once, in the loop's own graph, so {@code tf.stack} given the list raises an {@code InaccessibleTensorError}, and {@code len}
-	 * sees one element where eagerly there are three. Appending through {@code extend} does the same, and so does a read after the staged
-	 * loop inside an enclosing Python loop, or in the enclosing loop's next iteration. A loop over a Python {@code range} or a NumPy array,
-	 * which tracing unrolls, a {@code tf.range} loop that only updates a tensor accumulator, which the {@code tf.range} exemption of the
-	 * iteration check is for, and a list appended to but read only inside the loop, or not at all, remain P1. So do a list the loop makes
-	 * afresh on each iteration, which AutoGraph carries as a loop variable, and one an enclosing loop makes afresh and reads before the
-	 * staged loop. The refused functions also pin how the engine lowers the call: a read of {@code append} or {@code extend} from the list,
-	 * whose result the call invokes. Each was run on TensorFlow 2.9.3, decorated and not.
+	 * sees one element where eagerly there are three. A read through a variable the list is merged into after the loop, which is a phi of
+	 * the list, raises too. Appending through {@code extend} does the same, and so does a read after the staged loop inside an enclosing
+	 * Python loop, or in the enclosing loop's next iteration. A loop over a Python {@code range} or a NumPy array, which tracing unrolls, a
+	 * {@code tf.range} loop that only updates a tensor accumulator, which the {@code tf.range} exemption of the iteration check is for, and
+	 * a list appended to but read only inside the loop, or not at all, remain P1. So do a list the loop makes afresh on each iteration,
+	 * which AutoGraph carries as a loop variable, and one an enclosing loop makes afresh and reads before the staged loop. The refused
+	 * functions also pin how the engine lowers the call: a read of {@code append} or {@code extend} from the list, whose result the call
+	 * invokes. Each was run on TensorFlow 2.9.3, decorated and not.
 	 */
 	@Test
 	public void testTensorLoopListAppend() throws Exception {
 		Set<Function> functions = this.getFunctions();
 
-		for (String identifier : List.of("range_append", "ctc_shrink", "tensor_append", "range_extend", "range_append_len", "nested_append",
-				"nested_read_next")) {
+		for (String identifier : List.of("range_append", "range_append_merge", "ctc_shrink", "tensor_append", "range_extend",
+				"range_append_len", "nested_append", "nested_read_next")) {
 			Function function = findFunction(functions, identifier);
 			assertEquals("`" + identifier + "` reads after a staged loop a list the loop appends to.", TRUE,
 					function.getReadsListAppendedInTensorLoop());

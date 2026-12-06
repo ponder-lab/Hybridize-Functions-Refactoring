@@ -20,6 +20,17 @@ def range_append(x):
     return tf.stack(fires, 1)
 
 
+def range_append_merge(x):
+    fires = []
+    for t in tf.range(3):
+        fires.append(x[:, t] > 0)
+    if x.shape[0] > 1:
+        out = fires
+    else:
+        out = [x[:, 0] > 0]
+    return tf.stack(out, 1)
+
+
 def ctc_shrink(logits):
     batch_size, len_time, dim_output = logits.shape
     blk = dim_output - 1
@@ -147,6 +158,7 @@ def nested_fresh_read_before(x):
 x = tf.ones((2, 3))
 v = tf.ones((2,))
 assert range_append(x).shape == (2, 3)
+assert range_append_merge(x).shape == (2, 3)
 assert ctc_shrink(tf.random.uniform((2, 4, 5))).shape[0] == 2
 assert tensor_append(v).shape == (3, 2)
 assert range_extend(x).shape == (2, 3)

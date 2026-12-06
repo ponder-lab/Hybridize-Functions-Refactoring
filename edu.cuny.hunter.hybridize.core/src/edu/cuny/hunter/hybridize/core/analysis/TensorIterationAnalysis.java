@@ -33,6 +33,7 @@ import com.ibm.wala.ssa.IR;
 import com.ibm.wala.ssa.ISSABasicBlock;
 import com.ibm.wala.ssa.SSACFG;
 import com.ibm.wala.ssa.SSAInstruction;
+import com.ibm.wala.ssa.SSAPhiInstruction;
 import com.ibm.wala.util.graph.dominators.Dominators;
 
 /**
@@ -226,6 +227,11 @@ class TensorIterationAnalysis {
 	 * loop calls. A read is after the loop when a path leaves the loop and reaches it without passing the list's definition, so a read in a
 	 * later iteration of an enclosing loop counts, and one of a list the enclosing loop makes afresh does not. A list the loop makes afresh
 	 * on each iteration is not one defined before it: AutoGraph carries it as a loop variable, which a read after the loop may use.
+	 * <p>
+	 * AutoGraph stages more than this sees. A {@code for} whose body always returns or breaks has no back edge, so no body is found for it.
+	 * A {@code for} over a Python {@code range} with a tensor bound, such as {@code range(tf.shape(x)[0])}, is staged too, but the engine
+	 * doesn't type such a bound (https://github.com/wala/ML/issues/1225), so the loop isn't seen as staged. A {@code while} with a tensor
+	 * condition isn't scanned, nor is a list rebound by {@code l += [x]}, whose receiver is then the loop header's phi, nor {@code insert}.
 	 *
 	 * @param node The call-graph node to scan.
 	 * @return True iff a list the body of a staged loop adds to is read after the loop.
@@ -393,9 +399,24 @@ class TensorIterationAnalysis {
 					worklist.push(successor);
 			}
 
-		for (Iterator<SSAInstruction> uses = defUse.getUses(list); uses.hasNext();)
-			if (after.contains(ir.getBasicBlockForInstruction(uses.next())))
+		for (Iterator<SSAInstruction> uses = defUse.getUses(list); uses.hasNext();) {
+			SSAInstruction use = uses.next();
+
+			// A phi has no instruction index, and WALA compares instructions by index, so the instruction-to-block map can't be relied on
+			// to find a phi's block. Look for the phi itself among the phis of the blocks after the loop instead.
+			if (use instanceof SSAPhiInstruction phi ? holdsPhi(after, phi) : after.contains(ir.getBasicBlockForInstruction(use)))
 				return true;
+		}
+
+		return false;
+	}
+
+	/** True iff one of {@code blocks} holds {@code phi}, compared by identity. */
+	private static boolean holdsPhi(Set<ISSABasicBlock> blocks, SSAPhiInstruction phi) {
+		for (ISSABasicBlock block : blocks)
+			for (Iterator<SSAPhiInstruction> phis = block.iteratePhis(); phis.hasNext();)
+				if (phis.next() == phi)
+					return true;
 
 		return false;
 	}
