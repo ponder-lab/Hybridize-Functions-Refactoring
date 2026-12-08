@@ -58,6 +58,7 @@ import static org.junit.Assert.fail;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -83,7 +84,9 @@ import java.util.stream.Collectors;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IFolder;
 import org.eclipse.core.resources.IProject;
+import org.eclipse.core.resources.IWorkspace;
 import org.eclipse.core.resources.ResourceAttributes;
+import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.ILog;
 import org.eclipse.core.runtime.ILogListener;
@@ -21685,5 +21688,44 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertEquals("`consume` receives the pair, member by member.",
 				"[[tf.TensorSpec(shape=(4,), dtype=tf.float32), tf.TensorSpec(shape=(3,), dtype=tf.int32)]]",
 				consume.getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
+	}
+
+	/**
+	 * Test for #1354. The resolved calls of a workspace project are found without the UI navigator, whose model is empty without the
+	 * workbench, so the evaluator's {@code calls.csv} has a row for each of the project's resolved call expressions when it runs
+	 * headlessly, as here. Module-level calls are included.
+	 */
+	@Test
+	public void testCalls() throws Exception {
+		IWorkspace workspace = ResourcesPlugin.getWorkspace();
+		IProject project = workspace.getRoot().getProject(this.getName());
+		project.create(new NullProgressMonitor());
+		project.open(new NullProgressMonitor());
+
+		try {
+			try (InputStream contents = Files.newInputStream(getAbsolutePath(this.getInputTestFileName("A")))) {
+				project.getFile("A.py").create(contents, true, new NullProgressMonitor());
+			}
+
+			PythonNature.addNature(project, new NullProgressMonitor(), IPythonNature.PYTHON_VERSION_INTERPRETER, "/${PROJECT_DIR_NAME}",
+					null, IPythonNature.DEFAULT_INTERPRETER, null);
+			PythonNature projectNature = PythonNature.getPythonNature(project);
+			assertNotNull(projectNature);
+
+			// The nature's modules are restored by a job.
+			long deadline = System.currentTimeMillis() + 60_000;
+
+			while (projectNature.getAstManager() == null && System.currentTimeMillis() < deadline)
+				Thread.sleep(100);
+
+			assertNotNull("The project's modules must be restored.", projectNature.getAstManager());
+
+			Map<String, Set<String>> calls = edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, new NullProgressMonitor());
+
+			assertEquals(Map.of("A.Model", Set.of("Model"), "A.add_one", Set.of("add_one"), "A.inference",
+					Set.of("model.inference", "self.inference"), "A.main", Set.of("main")), calls);
+		} finally {
+			project.delete(true, true, new NullProgressMonitor());
+		}
 	}
 }

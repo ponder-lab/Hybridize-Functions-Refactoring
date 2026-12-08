@@ -1,13 +1,6 @@
 package edu.cuny.hunter.hybridize.eval.handlers;
 
-import static edu.cuny.hunter.hybridize.core.analysis.Util.getFullyQualifiedName;
-import static edu.cuny.hunter.hybridize.core.analysis.Util.getSelection;
 import static edu.cuny.hunter.hybridize.core.utils.Util.createHybridizeFunctionRefactoring;
-import static edu.cuny.hunter.hybridize.core.utils.Util.getDocument;
-import static edu.cuny.hunter.hybridize.core.utils.Util.getFile;
-import static edu.cuny.hunter.hybridize.core.utils.Util.getModuleName;
-import static edu.cuny.hunter.hybridize.core.utils.Util.getPythonNature;
-import static org.eclipse.core.runtime.IProgressMonitor.UNKNOWN;
 import static org.eclipse.core.runtime.Platform.getLog;
 import static org.python.pydev.plugin.nature.PythonNature.PYTHON_NATURE_ID;
 
@@ -21,7 +14,6 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -48,8 +40,6 @@ import org.eclipse.core.runtime.NullProgressMonitor;
 import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.SubMonitor;
 import org.eclipse.core.runtime.jobs.Job;
-import org.eclipse.jface.text.BadLocationException;
-import org.eclipse.jface.text.IDocument;
 import org.eclipse.jface.viewers.ISelection;
 import org.eclipse.jface.viewers.IStructuredSelection;
 import org.eclipse.ltk.core.refactoring.Change;
@@ -58,30 +48,18 @@ import org.eclipse.ltk.core.refactoring.RefactoringStatusEntry;
 import org.eclipse.ltk.core.refactoring.participants.ProcessorBasedRefactoring;
 import org.eclipse.ui.ISources;
 import org.eclipse.ui.handlers.HandlerUtil;
-import org.python.pydev.core.IPythonNature;
-import org.python.pydev.core.docutils.PySelection;
-import org.python.pydev.navigator.elements.PythonNode;
 import org.python.pydev.navigator.elements.PythonSourceFolder;
-import org.python.pydev.outline.ParsedItem;
-import org.python.pydev.parser.jython.SimpleNode;
-import org.python.pydev.parser.jython.ast.Call;
-import org.python.pydev.parser.jython.ast.VisitorBase;
-import org.python.pydev.parser.visitors.NodeUtils;
-import org.python.pydev.parser.visitors.scope.ASTEntryWithChildren;
 
 import com.google.common.collect.Sets;
 import com.google.common.collect.Sets.SetView;
 
 import edu.cuny.citytech.refactoring.common.core.TimeCollector;
 import edu.cuny.citytech.refactoring.common.eval.handlers.EvaluateRefactoringHandler;
-import edu.cuny.hunter.hybridize.core.analysis.AmbiguousDeclaringModuleException;
 import edu.cuny.hunter.hybridize.core.analysis.DepthLimitedPoint;
 import edu.cuny.hunter.hybridize.core.analysis.Function;
 import edu.cuny.hunter.hybridize.core.analysis.Function.HybridizationParameters;
 import edu.cuny.hunter.hybridize.core.analysis.InputSignature;
 import edu.cuny.hunter.hybridize.core.analysis.LostPyDevAnswerError;
-import edu.cuny.hunter.hybridize.core.analysis.NoDeclaringModuleException;
-import edu.cuny.hunter.hybridize.core.analysis.NoTextSelectionException;
 import edu.cuny.hunter.hybridize.core.analysis.Parameter;
 import edu.cuny.hunter.hybridize.core.analysis.Parameter.TensorTypeDimensionRow;
 import edu.cuny.hunter.hybridize.core.analysis.PreconditionSuccess;
@@ -636,83 +614,23 @@ public class EvaluateHybridizeFunctionRefactoringHandler extends EvaluateRefacto
 		}
 	}
 
+	/**
+	 * Prints a row for each resolved call expression of the given project: its target's fully qualified name and the expression called.
+	 *
+	 * @param printer The printer to print to.
+	 * @param project The project whose calls to print.
+	 * @param monitor The progress monitor to use.
+	 * @throws IOException If a row can't be printed or a file's contents can't be read.
+	 * @throws ExecutionException If a file can't be parsed or its calls can't be visited.
+	 * @throws CoreException If a file or folder can't be read.
+	 */
 	private static void printCalls(CSVPrinter printer, IProject project, IProgressMonitor monitor)
 			throws IOException, ExecutionException, CoreException {
-		SubMonitor progress = SubMonitor.convert(monitor, "Printing calls.", UNKNOWN);
-		Set<PythonNode> pythonNodes = Util.getPythonNodes(project);
-		progress.setWorkRemaining(pythonNodes.size());
-		Map<String, Set<String>> fqnToExprs = new HashMap<>();
+		Map<String, Set<String>> fqnToExprs = Util.getCalls(project, monitor);
 
-		for (PythonNode pythonNode : pythonNodes) {
-			String moduleName = getModuleName(pythonNode);
-			File file = getFile(pythonNode);
-			IDocument document = getDocument(pythonNode);
-			IPythonNature nature = getPythonNature(pythonNode);
-
-			ParsedItem entry = pythonNode.entry;
-			ASTEntryWithChildren ast = entry.getAstThis();
-			SimpleNode node = ast.node;
-
-			try {
-				node.accept(new VisitorBase() {
-
-					@Override
-					public void traverse(SimpleNode node) throws Exception {
-						node.traverse(this);
-					}
-
-					@Override
-					protected Object unhandled_node(SimpleNode node) throws Exception {
-						return null;
-					}
-
-					@Override
-					public Object visitCall(Call call) throws Exception {
-						String fqn = null;
-						PySelection selection = null;
-
-						try {
-							selection = getSelection(call.func, document);
-							fqn = getFullyQualifiedName(call, moduleName, file, selection, nature, progress.split(UNKNOWN));
-						} catch (AmbiguousDeclaringModuleException | NoDeclaringModuleException | NoTextSelectionException
-								| BadLocationException e) {
-							String selectedText = null;
-
-							try {
-								if (selection != null)
-									selectedText = selection.getSelectedText();
-							} catch (BadLocationException e1) {
-								LOG.info("Can't get selected text for selection: " + selection, e1);
-							}
-
-							LOG.info(String.format(
-									"Can't determine FQN of function call expression: %s in selection: %s, module: %s, file: %s, and project: %s.",
-									NodeUtils.getFullRepresentationString(call), selectedText, moduleName, file, project), e);
-						}
-
-						if (fqn != null)
-							fqnToExprs.merge(fqn, Sets.newHashSet(NodeUtils.getFullRepresentationString(call.func)), (s1, s2) -> {
-								s1.addAll(s2);
-								return s1;
-							});
-
-						return super.visitCall(call);
-					}
-				});
-			} catch (Exception e) {
-				LOG.error("Failed to collect function calls..", e);
-				throw new ExecutionException("Failed to collect function calls.", e);
-			}
-
-			progress.worked(1);
-		}
-
-		for (String fqn : fqnToExprs.keySet()) {
-			Set<String> exprs = fqnToExprs.get(fqn);
-
-			for (String expr : exprs)
-				printer.printRecord(project.getName(), fqn, expr);
-		}
+		for (Map.Entry<String, Set<String>> entry : fqnToExprs.entrySet())
+			for (String expr : entry.getValue())
+				printer.printRecord(project.getName(), entry.getKey(), expr);
 	}
 
 	private static String[] buildFunctionAttributeColumnNames() {
