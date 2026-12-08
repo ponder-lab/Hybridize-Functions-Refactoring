@@ -19535,6 +19535,66 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: a hybrid method passed to
+	 * {@code tf.saved_model.save} as {@code signatures} is exported as a serving signature, which TensorFlow builds only from a
+	 * {@code tf.function}, so it is not de-hybridized and fails with {@link PreconditionFailure#IS_SAVED_MODEL_SIGNATURE}.
+	 * {@code CustomModule.control_flow} reduces tensorflow/tfjs's {@code _create_saved_model_v2_with_control_flow_v2} with its input
+	 * signature removed, and is passed itself; {@code ConcreteModule.control_flow} is passed through the concrete function a
+	 * {@code TensorSpec} traces. Each is called only with Python integers, so it has no tensor parameter, and P2 would otherwise convert it
+	 * to eager. Measured on TensorFlow 2.9.3, eagerly the first save raises a {@code ValueError} and the second's
+	 * {@code get_concrete_function} an {@code AttributeError}.
+	 */
+	@Test
+	public void testSavedModelSignature() throws Exception {
+		helperAssertSavedModelSignature();
+	}
+
+	/**
+	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: {@link #testSavedModelSignature()} with each method
+	 * passed as the value of a {@code signatures} mapping, itself or through its concrete function.
+	 */
+	@Test
+	public void testSavedModelSignatureMapping() throws Exception {
+		helperAssertSavedModelSignature();
+	}
+
+	/**
+	 * Asserts that {@code CustomModule.control_flow} and {@code ConcreteModule.control_flow}, hybrid methods with no tensor parameter, are
+	 * found exported as SavedModel signatures and kept hybrid with {@link PreconditionFailure#IS_SAVED_MODEL_SIGNATURE}.
+	 */
+	private void helperAssertSavedModelSignature() throws Exception {
+		Set<Function> functions = this.getFunctions();
+
+		for (String identifier : List.of("CustomModule.control_flow", "ConcreteModule.control_flow")) {
+			Function function = findFunction(functions, identifier);
+			assertTrue("`" + identifier + "` is hybrid.", function.isHybrid());
+			assertEquals("`" + identifier + "` has no tensor parameter.", FALSE, function.getHasTensorParameter());
+			assertEquals("`" + identifier + "` is exported as a SavedModel signature.", TRUE, function.getSavedModelSignature());
+			assertNull("`" + identifier + "` must not pass a precondition.", function.getPassingPrecondition());
+			assertNotNull("`" + identifier + "` fails with IS_SAVED_MODEL_SIGNATURE.",
+					function.getStatus().getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.IS_SAVED_MODEL_SIGNATURE.getCode()));
+			assertFalse("`" + identifier + "` is not de-hybridized.", function.getTransformations().contains(CONVERT_TO_EAGER));
+		}
+	}
+
+	/**
+	 * The control for https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: the method of
+	 * {@link #testSavedModelSignature()}, passed to no {@code signatures} argument while the program saves another module, is not exported
+	 * as a signature, and P2 still de-hybridizes it.
+	 */
+	@Test
+	public void testSavedModelSignatureUnexported() throws Exception {
+		Function function = this.getFunction("CustomModule.control_flow");
+		assertTrue("`CustomModule.control_flow` is hybrid.", function.isHybrid());
+		assertEquals("`CustomModule.control_flow` is not exported as a SavedModel signature.", FALSE, function.getSavedModelSignature());
+		assertNull("`CustomModule.control_flow` does not fail with IS_SAVED_MODEL_SIGNATURE.",
+				function.getEntryMatchingFailure(PreconditionFailure.IS_SAVED_MODEL_SIGNATURE));
+		assertEquals("`CustomModule.control_flow` de-hybridizes (P2).", P2, function.getPassingPrecondition());
+		assertEquals("`CustomModule.control_flow` is de-hybridized.", Collections.singleton(CONVERT_TO_EAGER),
+				function.getTransformations());
+	}
+
+	/**
 	 * Asserts that the function named {@code identifier} may build a layer, has the given receiver, and is refused with
 	 * {@link PreconditionFailure#MAY_BUILD_LAYERS} for the given shape, or is not refused when {@code shape} is {@code null}.
 	 *

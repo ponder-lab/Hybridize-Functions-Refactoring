@@ -1243,6 +1243,12 @@ public class Function {
 	private Boolean replicaInvoked;
 
 	/**
+	 * Whether this function is exported as a SavedModel serving signature, computed by {@link #computeSavedModelSignature} (issue 1352).
+	 * {@code null} until computed.
+	 */
+	private Boolean savedModelSignature;
+
+	/**
 	 * Whether this function's enclosing class transitively extends the Keras {@code Layer} or {@code Model} class as the engine models it,
 	 * computed by {@link #computeExtendsKerasCallableClass(CallGraph)} (issue 1099). False until computed, when not a method, and when the
 	 * walk finds no such class.
@@ -2349,6 +2355,10 @@ public class Function {
 	 * {@link PreconditionFailure#HAS_GRAPH_ONLY_CALLS} before either, whichever hybrid-to-eager rule selected the conversion, since running
 	 * the call eagerly breaks it (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1171).
 	 * <p>
+	 * A function exported as a SavedModel serving signature ({@link #getSavedModelSignature()}) without a supplied {@code input_signature}
+	 * is kept hybrid with {@link PreconditionFailure#IS_SAVED_MODEL_SIGNATURE}, since TensorFlow builds a signature only from a
+	 * {@code tf.function} (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352).
+	 * <p>
 	 * A function a caller passes a set ({@link #checkSetArguments}) is left hybrid as well, with no failure, since each such call raises
 	 * and removing the decorator would make it run instead; its {@link Information#SET_ARGUMENT} warning says why
 	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1184).
@@ -2369,6 +2379,13 @@ public class Function {
 							+ "or an optimizer's get_gradients; eagerly, it raises or returns None gradients.");
 		else if (this.getHybridizationParameters().hasInputSignatureParam())
 			this.addFailure(PreconditionFailure.HAS_SUPPLIED_INPUT_SIGNATURE, getSuppliedInputSignatureMessage(precondition));
+		else if (TRUE.equals(this.getSavedModelSignature()))
+			// Exported as a serving signature, which TensorFlow builds only from a tf.function, so with the decorator removed the export
+			// raises whatever the callers pass (issue 1352). A safety failure, so it holds whichever rule would have de-hybridized the
+			// function.
+			this.addFailure(PreconditionFailure.IS_SAVED_MODEL_SIGNATURE,
+					"Can't de-hybridize a function exported as a SavedModel signature; TensorFlow builds a signature only from a "
+							+ "tf.function, so the export would raise.");
 		else if (TRUE.equals(this.hasSetArguments))
 			// A caller passes a set, so each such call raises; removing the decorator would make it run instead, which no refactoring may
 			// do. The function is left hybrid, and the SET_ARGUMENT warning says why (issue 1184).
@@ -2953,6 +2970,39 @@ public class Function {
 		}
 
 		return ret;
+	}
+
+	/**
+	 * Computes whether this function is exported as a SavedModel serving signature (issue 1352): its own object, or a {@code tf.function}
+	 * wrapping it, is a save call's {@code signatures} value, an entry of a container passed there, or the receiver of a
+	 * {@code get_concrete_function} call giving either. The function's own object has the type of its declaring-class reference.
+	 *
+	 * @param exportAnalysis The program's exports.
+	 * @see ExportAnalysis#isSignature(TypeReference)
+	 */
+	public void computeSavedModelSignature(ExportAnalysis exportAnalysis) {
+		TypeReference functionType;
+
+		try {
+			functionType = this.getDeclaringClass();
+		} catch (CoreException e) {
+			LOG.warn("Can't determine whether " + this + " is exported as a SavedModel signature.", e);
+			return;
+		}
+
+		this.savedModelSignature = exportAnalysis.isSignature(functionType);
+		LOG.info(this + (this.savedModelSignature ? " is" : " is not") + " exported as a SavedModel signature.");
+	}
+
+	/**
+	 * Whether this {@link Function} is exported as a SavedModel serving signature (issue 1352).
+	 *
+	 * @return {@code TRUE} when it is found passed as a save call's {@code signatures}, {@code FALSE} when it is not, or {@code null} when
+	 *         not computed, as for a function that is not hybrid.
+	 * @see #computeSavedModelSignature(ExportAnalysis)
+	 */
+	public Boolean getSavedModelSignature() {
+		return this.savedModelSignature;
 	}
 
 	/**
