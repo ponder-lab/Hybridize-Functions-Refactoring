@@ -58,6 +58,7 @@ import static org.junit.Assert.fail;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -83,7 +84,9 @@ import java.util.stream.Collectors;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IFolder;
 import org.eclipse.core.resources.IProject;
+import org.eclipse.core.resources.IWorkspace;
 import org.eclipse.core.resources.ResourceAttributes;
+import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.ILog;
 import org.eclipse.core.runtime.ILogListener;
@@ -21745,5 +21748,145 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertEquals("`consume` receives the pair, member by member.",
 				"[[tf.TensorSpec(shape=(4,), dtype=tf.float32), tf.TensorSpec(shape=(3,), dtype=tf.int32)]]",
 				consume.getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
+	}
+
+	/**
+	 * Test for #1354. The resolved calls of a workspace project are found without the UI navigator, whose model is empty without the
+	 * workbench, so the evaluator's {@code calls.csv} has a row for each of the project's resolved call expressions when it runs
+	 * headlessly, as here. Module-level calls are included.
+	 */
+	@Test
+	public void testCalls() throws Exception {
+		Map<String, Set<String>> calls = this.getCalls(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A"))));
+
+		assertEquals(Map.of("A.Model", Set.of("Model"), "A.add_one", Set.of("add_one"), "A.inference",
+				Set.of("model.inference", "self.inference"), "A.main", Set.of("main")), calls);
+	}
+
+	/**
+	 * Test for #1354. A call whose target can't be resolved, whether it names nothing defined, is an attribute of an object of unknown
+	 * type, or calls an expression with no name (a subscript), is left out of the calls and logged, and the collection goes on: the calls
+	 * nested in an unresolved call's arguments, and the calls after it, are still collected.
+	 */
+	@Test
+	public void testCalls2() throws Exception {
+		ILog utilLog = getLog(edu.cuny.hunter.hybridize.core.utils.Util.class);
+		List<IStatus> captured = new ArrayList<>();
+		ILogListener listener = (status, plugin) -> captured.add(status);
+		utilLog.addLogListener(listener);
+		Map<String, Set<String>> calls;
+
+		try {
+			calls = this.getCalls(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A"))));
+		} finally {
+			utilLog.removeLogListener(listener);
+		}
+
+		assertEquals(Map.of("A.add_one", Set.of("add_one"), "A.unresolved", Set.of("unresolved")), calls);
+
+		Set<String> unresolved = captured.stream().filter(s -> s.getSeverity() == IStatus.INFO).map(IStatus::getMessage)
+				.filter(m -> m.startsWith("Can't determine FQN of function call expression: ")).collect(toSet());
+
+		// One each for `undefined_function()`, `[add_one][0](...)`, and `text.count(...)`.
+		assertEquals("Each unresolved call must be logged: " + unresolved, 3, unresolved.size());
+		assertTrue("The call to the undefined name must be logged: " + unresolved,
+				unresolved.stream().anyMatch(m -> m.contains("undefined_function")));
+	}
+
+	/**
+	 * Test for #1354. A file that doesn't parse contributes no calls and doesn't fail the collection of the others. The unparsable file's
+	 * contents come from {@code B.txt} rather than a {@code .py} fixture so that the repository's Python formatter, which can't parse it
+	 * either, never reads it.
+	 */
+	@Test
+	public void testCalls3() throws Exception {
+		Path a = getAbsolutePath(this.getInputTestFileName("A"));
+		Map<String, Set<String>> calls = this.getCalls(Map.of("A.py", a, "B.py", a.resolveSibling("B.txt")));
+
+		assertEquals(Map.of("A.add_one", Set.of("add_one")), calls);
+	}
+
+	/**
+	 * Test for #1354. The function definitions of a workspace project are found by the same parser the calls are collected with, without
+	 * the UI navigator, and a file that doesn't parse contributes none.
+	 */
+	@Test
+	public void testCalls4() throws Exception {
+		Path a = getAbsolutePath(this.getInputTestFileName("A"));
+		Set<String> names = this.inProject(Map.of("A.py", a, "B.py", a.resolveSibling("B.txt")),
+				project -> edu.cuny.hunter.hybridize.core.utils.Util.getFunctionDefinitions(project).stream()
+						.map(d -> NodeUtils.getRepresentationString(d.getFunctionDef())).collect(toSet()));
+
+		assertEquals(Set.of("add_one"), names);
+	}
+
+	/**
+	 * Collects the resolved calls of a new workspace project holding the given files, as the evaluator does headlessly.
+	 *
+	 * @param files The project's files, each name in the project mapped to the file whose contents it gets.
+	 * @return The project's resolved call expressions, keyed by their targets' fully qualified names.
+	 * @throws Exception If the project can't be set up or its calls can't be collected.
+	 */
+	private Map<String, Set<String>> getCalls(Map<String, Path> files) throws Exception {
+		return this.inProject(files, project -> edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, new NullProgressMonitor()));
+	}
+
+	/**
+	 * A computation over a workspace project.
+	 *
+	 * @param <T> The type of the computation's result.
+	 */
+	@FunctionalInterface
+	private interface ProjectFunction<T> {
+
+		/**
+		 * Computes a result from the given project.
+		 *
+		 * @param project The project to compute from.
+		 * @return The result.
+		 * @throws Exception If the result can't be computed.
+		 */
+		T apply(IProject project) throws Exception;
+	}
+
+	/**
+	 * Applies the given function to a new workspace project holding the given files, as the evaluator sees them headlessly, then deletes
+	 * the project.
+	 *
+	 * @param <T> The type of the function's result.
+	 * @param files The project's files, each name in the project mapped to the file whose contents it gets.
+	 * @param function The function to apply to the project.
+	 * @return The function's result.
+	 * @throws Exception If the project can't be set up or the function fails.
+	 */
+	private <T> T inProject(Map<String, Path> files, ProjectFunction<T> function) throws Exception {
+		IWorkspace workspace = ResourcesPlugin.getWorkspace();
+		IProject project = workspace.getRoot().getProject(this.getName());
+		project.create(new NullProgressMonitor());
+		project.open(new NullProgressMonitor());
+
+		try {
+			for (Entry<String, Path> file : files.entrySet())
+				try (InputStream contents = Files.newInputStream(file.getValue())) {
+					project.getFile(file.getKey()).create(contents, true, new NullProgressMonitor());
+				}
+
+			PythonNature.addNature(project, new NullProgressMonitor(), IPythonNature.PYTHON_VERSION_INTERPRETER, "/${PROJECT_DIR_NAME}",
+					null, IPythonNature.DEFAULT_INTERPRETER, null);
+			PythonNature projectNature = PythonNature.getPythonNature(project);
+			assertNotNull(projectNature);
+
+			// The nature's modules are restored by a job.
+			long deadline = System.currentTimeMillis() + 60_000;
+
+			while (projectNature.getAstManager() == null && System.currentTimeMillis() < deadline)
+				Thread.sleep(100);
+
+			assertNotNull("The project's modules must be restored.", projectNature.getAstManager());
+
+			return function.apply(project);
+		} finally {
+			project.delete(true, true, new NullProgressMonitor());
+		}
 	}
 }

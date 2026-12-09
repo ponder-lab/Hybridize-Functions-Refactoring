@@ -1,5 +1,7 @@
 package edu.cuny.hunter.hybridize.core.utils;
 
+import static edu.cuny.hunter.hybridize.core.analysis.Util.getFullyQualifiedName;
+import static edu.cuny.hunter.hybridize.core.analysis.Util.getSelection;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.stream.Collectors.toList;
 import static org.eclipse.core.runtime.Platform.getLog;
@@ -13,7 +15,10 @@ import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 
 import org.eclipse.core.commands.ExecutionException;
 import org.eclipse.core.resources.IContainer;
@@ -24,12 +29,16 @@ import org.eclipse.core.resources.IResource;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.ILog;
 import org.eclipse.core.runtime.IPath;
+import org.eclipse.core.runtime.IProgressMonitor;
+import org.eclipse.core.runtime.SubMonitor;
+import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.Document;
 import org.eclipse.jface.text.IDocument;
 import org.eclipse.ltk.core.refactoring.Refactoring;
 import org.eclipse.ltk.core.refactoring.participants.ProcessorBasedRefactoring;
 import org.python.pydev.core.IPythonNature;
-import org.python.pydev.navigator.PythonModelProvider;
+import org.python.pydev.core.MisconfigurationException;
+import org.python.pydev.core.docutils.PySelection;
 import org.python.pydev.navigator.elements.IWrappedResource;
 import org.python.pydev.navigator.elements.PythonFile;
 import org.python.pydev.navigator.elements.PythonNode;
@@ -38,20 +47,24 @@ import org.python.pydev.outline.ParsedItem;
 import org.python.pydev.parser.PyParser;
 import org.python.pydev.parser.PyParser.ParserInfo;
 import org.python.pydev.parser.jython.SimpleNode;
+import org.python.pydev.parser.jython.ast.Call;
 import org.python.pydev.parser.jython.ast.FunctionDef;
+import org.python.pydev.parser.jython.ast.VisitorBase;
+import org.python.pydev.parser.visitors.NodeUtils;
 import org.python.pydev.parser.visitors.scope.ASTEntryWithChildren;
 import org.python.pydev.plugin.nature.PythonNature;
 import org.python.pydev.shared_core.parsing.BaseParser.ParseOutput;
 
+import edu.cuny.hunter.hybridize.core.analysis.AmbiguousDeclaringModuleException;
 import edu.cuny.hunter.hybridize.core.analysis.FunctionDefinition;
 import edu.cuny.hunter.hybridize.core.analysis.FunctionExtractor;
+import edu.cuny.hunter.hybridize.core.analysis.NoDeclaringModuleException;
+import edu.cuny.hunter.hybridize.core.analysis.NoTextSelectionException;
 import edu.cuny.hunter.hybridize.core.refactorings.HybridizeFunctionRefactoringProcessor;
 
 public class Util {
 
 	private static final ILog LOG = getLog(Util.class);
-
-	private static final PythonModelProvider provider = new PythonModelProvider();
 
 	public static Refactoring createRefactoring(Set<FunctionDefinition> functionDefinitions) {
 		return new ProcessorBasedRefactoring(new HybridizeFunctionRefactoringProcessor(functionDefinitions));
@@ -163,6 +176,110 @@ public class Util {
 	}
 
 	/**
+	 * Returns the call expressions under the given resource whose targets PyDev resolves, keyed by each target's fully qualified name, as
+	 * {@link edu.cuny.hunter.hybridize.core.analysis.Util#getFullyQualifiedName(SimpleNode, String, File, PySelection, IPythonNature, IProgressMonitor)}
+	 * spells it. Each name maps to the source text of the expressions called, without their arguments. The resource's Python files are
+	 * found as {@link #getFunctionDefinitions(IResource)} finds them, without the UI navigator, so this works headlessly (e.g., the
+	 * evaluator) as well as in the IDE. Every call expression of each file is visited, including those at module level. A call whose target
+	 * can't be resolved is left out and logged.
+	 *
+	 * @param resource The resource (project, folder, or file) to search.
+	 * @param monitor The progress monitor to use.
+	 * @return The resolved call expressions, keyed by their targets' fully qualified names, in order.
+	 * @throws ExecutionException If a file can't be parsed or its calls can't be visited.
+	 * @throws CoreException If a file or folder can't be read.
+	 * @throws IOException If a file's contents can't be read.
+	 */
+	public static Map<String, Set<String>> getCalls(IResource resource, IProgressMonitor monitor)
+			throws ExecutionException, CoreException, IOException {
+		Set<IFile> pythonFiles = getPythonSourceFiles(resource);
+		SubMonitor progress = SubMonitor.convert(monitor, "Collecting calls.", pythonFiles.size());
+		Map<String, Set<String>> ret = new TreeMap<>();
+
+		for (IFile pythonFile : pythonFiles)
+			collectCalls(pythonFile, ret, progress.split(1));
+
+		return ret;
+	}
+
+	/**
+	 * Adds the call expressions of the given Python file whose targets PyDev resolves to the given map, keyed by each target's fully
+	 * qualified name.
+	 *
+	 * @param pythonFile The Python file to search.
+	 * @param calls The map from a target's fully qualified name to the expressions that call it, to add to.
+	 * @param monitor The progress monitor to use.
+	 * @throws ExecutionException If the file can't be parsed or its calls can't be visited.
+	 * @throws CoreException If the file can't be read.
+	 * @throws IOException If the file's contents can't be read.
+	 */
+	private static void collectCalls(IFile pythonFile, Map<String, Set<String>> calls, IProgressMonitor monitor)
+			throws ExecutionException, CoreException, IOException {
+		IDocument document = getDocument(pythonFile);
+		File file = getFile(pythonFile);
+		String moduleName = getModuleName(pythonFile);
+		PythonNature nature = getPythonNature(pythonFile);
+		SubMonitor progress = SubMonitor.convert(monitor);
+
+		try {
+			SimpleNode moduleRoot = parse(document, nature, moduleName, file);
+
+			if (moduleRoot == null)
+				return;
+
+			moduleRoot.accept(new VisitorBase() {
+
+				@Override
+				public void traverse(SimpleNode node) throws Exception {
+					node.traverse(this);
+				}
+
+				@Override
+				protected Object unhandled_node(SimpleNode node) throws Exception {
+					return null;
+				}
+
+				@Override
+				public Object visitCall(Call call) throws Exception {
+					try {
+						PySelection selection = getSelection(call.func, document);
+						String fqn = getFullyQualifiedName(call, moduleName, file, selection, nature, progress.split(0));
+						calls.computeIfAbsent(fqn, k -> new TreeSet<>()).add(NodeUtils.getFullRepresentationString(call.func));
+					} catch (AmbiguousDeclaringModuleException | NoDeclaringModuleException | NoTextSelectionException
+							| BadLocationException e) {
+						LOG.info(
+								String.format("Can't determine FQN of function call expression: %s, module: %s, file: %s, and project: %s.",
+										NodeUtils.getFullRepresentationString(call), moduleName, file, pythonFile.getProject()),
+								e);
+					}
+
+					return super.visitCall(call);
+				}
+			});
+		} catch (Exception e) {
+			LOG.error("Failed to collect function calls from: " + pythonFile + ".", e);
+			throw new ExecutionException("Failed to collect function calls from: " + pythonFile + ".", e);
+		}
+	}
+
+	/**
+	 * Parses the given document directly, without the navigator.
+	 *
+	 * @param document The document to parse.
+	 * @param nature The nature of the document's project.
+	 * @param moduleName The name of the document's module.
+	 * @param file The file holding the document.
+	 * @return The module's AST root, or {@code null} if the parser produced none.
+	 * @throws MisconfigurationException If the nature's grammar version can't be determined.
+	 */
+	private static SimpleNode parse(IDocument document, PythonNature nature, String moduleName, File file)
+			throws MisconfigurationException {
+		ParserInfo parserInfo = new ParserInfo(document, nature, moduleName, file);
+		ParseOutput parseOutput = PyParser.reparseDocument(parserInfo);
+		return parseOutput.ast instanceof SimpleNode node ? node : null;
+	}
+
+	/**
 	 * Parses the given Python file directly (no navigator) and returns its {@link FunctionDefinition}s.
 	 *
 	 * @param pythonFile The Python file to parse.
@@ -182,14 +299,12 @@ public class Util {
 		SimpleNode moduleRoot;
 
 		try {
-			ParserInfo parserInfo = new ParserInfo(document, nature, moduleName, file);
-			ParseOutput parseOutput = PyParser.reparseDocument(parserInfo);
+			moduleRoot = parse(document, nature, moduleName, file);
 
-			if (!(parseOutput.ast instanceof SimpleNode node))
+			if (moduleRoot == null)
 				return ret;
 
-			moduleRoot = node;
-			node.accept(functionExtractor);
+			moduleRoot.accept(functionExtractor);
 		} catch (Exception e) {
 			LOG.error("Failed to extract functions from: " + pythonFile + ".", e);
 			throw new ExecutionException("Failed to extract functions from: " + pythonFile + ".", e);
@@ -222,20 +337,6 @@ public class Util {
 	public static File getFile(IFile file) {
 		URI uri = file.getRawLocationURI();
 		return new File(uri);
-	}
-
-	public static Set<PythonNode> getPythonNodes(Object obj) {
-		Set<PythonNode> ret = new HashSet<>();
-
-		if (obj instanceof PythonNode) {
-			PythonNode pythonNode = (PythonNode) obj;
-			ret.add(pythonNode);
-		} else {
-			Object[] children = provider.getChildren(obj);
-			for (Object child : children)
-				ret.addAll(getPythonNodes(child));
-		}
-		return ret;
 	}
 
 	public static Set<FunctionDefinition> process(PythonNode pythonNode) throws ExecutionException, CoreException, IOException {
