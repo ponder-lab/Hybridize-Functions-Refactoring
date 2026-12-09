@@ -1,3 +1,4 @@
+import hashlib
 import os
 import shutil
 import subprocess
@@ -221,10 +222,196 @@ class TrimTest(unittest.TestCase):
                     run.trim_of({**self.SUBJECT, field: value}, {})
 
     def test_a_trim_field_in_the_local_config_is_refused(self):
-        for local in ({"sparse": ["/b.py"]}, {"exclude": ["x"]}, {"note": "n"}):
+        for local in (
+            {"sparse": ["/b.py"]},
+            {"exclude": ["x"]},
+            {"note": "n"},
+            {"truncate": {"a.py": 1}},
+        ):
             with self.subTest(local=local):
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(RuntimeError, "belongs in the manifest"):
                     run.trim_of(self.SUBJECT, local)
+
+    def test_a_truncate_is_read_as_declared(self):
+        truncate = {"models/core/a.py": 107, "b.py": 1}
+        self.assertEqual(
+            run.trim_of({**self.SUBJECT, "truncate": truncate}, {})["truncate"],
+            truncate,
+        )
+
+    def test_a_malformed_truncate_is_refused(self):
+        for value in (
+            {},
+            [],
+            ["a.py", 1],
+            "a.py",
+            107,
+            {"": 1},
+            {"a.py": 0},
+            {"a.py": -1},
+            {"a.py": True},
+            {"a.py": 1.0},
+            {"a.py": "107"},
+            {"a.py": None},
+            {"/abs/a.py": 1},
+            {"../a.py": 1},
+            {"core/../../a.py": 1},
+            {"core/..": 1},
+        ):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(RuntimeError, "^p: truncate"):
+                    run.trim_of({**self.SUBJECT, "truncate": value}, {})
+
+
+class TruncateTest(unittest.TestCase):
+    """A ``truncate`` cuts files of the analyzed copy, never of the checkout, to a prefix of their
+    lines. Its paths are relative to the copy's root, as the per-function ``file`` keys are, here
+    with the repository nested one directory below the checkout's root."""
+
+    # Lines 1-6 parse; line 9 does not.
+    MODEL = (
+        b"import tensorflow as tf\n\n\n"
+        b"@tf.function(input_signature=[tf.TensorSpec([3])])\n"
+        b"def f(x):\n    return x\n\n\ndef broken(:\n    pass\n"
+    )
+    # CRLF; lines 1-3 parse, line 4 does not.
+    DEBUG = (
+        b"from core.tf_models import abstract_model\r\n\r\n"
+        b"abstract_model.f(tf.ones([3]))\r\nprint(  # never closed\r\n"
+    )
+    MODEL_PATH = "models/core/tf_models/abstract_model.py"
+    DEBUG_PATH = "models/core/tf_models/exploratory/debug_experiments.py"
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.source = os.path.join(self.directory.name, "models-eaed30742")
+        repository = os.path.join(self.source, "models")
+        for path, data in (
+            (self.MODEL_PATH, self.MODEL),
+            (self.DEBUG_PATH, self.DEBUG),
+        ):
+            os.makedirs(os.path.dirname(os.path.join(self.source, path)), exist_ok=True)
+            with open(os.path.join(self.source, path), "wb") as f:
+                f.write(data)
+        git = ["git", "-C", repository, "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", "init", "-q", repository], check=True)
+        subprocess.run(git + ["config", "core.autocrlf", "false"], check=True)
+        subprocess.run(git + ["add", "."], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", "c"], check=True)
+        head = subprocess.run(
+            git + ["rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        )
+        self.subject = {
+            "path": "models-eaed30742",
+            "sha": head.stdout.strip(),
+            "functions": [],
+        }
+        self.work = os.path.join(self.directory.name, "out", "models-eaed30742")
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def read(self, root, path):
+        with open(os.path.join(root, path), "rb") as f:
+            return f.read()
+
+    def assert_checkout_untouched(self):
+        self.assertEqual(self.read(self.source, self.MODEL_PATH), self.MODEL)
+        self.assertEqual(self.read(self.source, self.DEBUG_PATH), self.DEBUG)
+        status = subprocess.run(
+            ["git", "-C", os.path.join(self.source, "models"), "status", "--porcelain"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(status.stdout, "")
+
+    def copy(self, truncate):
+        return run.analyzed_copy(
+            self.subject, self.source, self.work, {"truncate": truncate}
+        )
+
+    def test_the_copy_keeps_the_prefix_byte_for_byte_and_records_it(self):
+        trim, _ = self.copy({self.DEBUG_PATH: 3})
+        kept = b"from core.tf_models import abstract_model\r\n\r\nabstract_model.f(tf.ones([3]))\r\n"
+        self.assertEqual(self.read(self.work, self.DEBUG_PATH), kept)
+        self.assertEqual(trim["truncate"], {self.DEBUG_PATH: 3})
+        self.assertEqual(
+            trim["truncate_applied"],
+            {
+                self.DEBUG_PATH: {
+                    "lines kept": 3,
+                    "original lines": 4,
+                    "original sha256": hashlib.sha256(self.DEBUG).hexdigest(),
+                    "kept sha256": hashlib.sha256(kept).hexdigest(),
+                }
+            },
+        )
+        self.assert_checkout_untouched()
+
+    def test_the_copy_is_truncated_before_it_is_stripped(self):
+        # The model's tail does not parse, so stripping it before the cut would fail.
+        self.subject["functions"] = [
+            {"file": self.MODEL_PATH, "qualname": "f", "line": 5}
+        ]
+        trim, records = self.copy({self.MODEL_PATH: 6, self.DEBUG_PATH: 3})
+        self.assertEqual(
+            [(r["file"], r["qualname"]) for r in records], [(self.MODEL_PATH, "f")]
+        )
+        self.assertEqual(
+            self.read(self.work, self.MODEL_PATH),
+            b"import tensorflow as tf\n\n\n@tf.function()\ndef f(x):\n    return x\n",
+        )
+        self.assertEqual(
+            trim["truncate_applied"][self.MODEL_PATH]["original lines"], 10
+        )
+        self.assert_checkout_untouched()
+
+    def test_lines_keep_their_own_endings(self):
+        for data, lines in (
+            (b"", []),
+            (b"a\n", [b"a\n"]),
+            (b"a\r\nb", [b"a\r\n", b"b"]),
+            (b"a\rb\n\n", [b"a\rb\n", b"\n"]),
+        ):
+            with self.subTest(data=data):
+                self.assertEqual(run.lines_of(data), lines)
+                self.assertEqual(b"".join(run.lines_of(data)), data)
+
+    def assert_refused(self, truncate, reason):
+        with self.assertRaisesRegex(RuntimeError, reason) as refusal:
+            self.copy(truncate)
+        (path,) = truncate
+        self.assertIn("models-eaed30742: ", str(refusal.exception))
+        self.assertIn(path, str(refusal.exception))
+        self.assert_checkout_untouched()
+
+    def test_a_missing_file_is_refused(self):
+        self.assert_refused(
+            {"core/tf_models/exploratory/debug_experiments.py": 3}, "no such file"
+        )
+
+    def test_a_file_shorter_than_the_cut_is_refused(self):
+        self.assert_refused({self.DEBUG_PATH: 5}, "has only 4 lines")
+
+    def test_a_prefix_that_does_not_parse_is_refused(self):
+        self.assert_refused({self.DEBUG_PATH: 4}, "do not parse")
+
+    def test_a_directory_is_refused(self):
+        self.assert_refused({"models/core": 1}, "not a regular file")
+
+    def test_a_file_under_a_symbolic_link_is_refused(self):
+        # Writing through the link would reach the checkout.
+        os.makedirs(os.path.dirname(self.work))
+        run.prepare(self.subject, self.source, self.work)
+        os.remove(os.path.join(self.work, self.DEBUG_PATH))
+        os.symlink(
+            os.path.join(self.source, self.DEBUG_PATH),
+            os.path.join(self.work, self.DEBUG_PATH),
+        )
+        with self.assertRaisesRegex(RuntimeError, "symbolic link"):
+            run.truncate_copy(self.subject, self.work, {self.DEBUG_PATH: 3})
+        self.assert_checkout_untouched()
 
 
 class PrepareTest(unittest.TestCase):
