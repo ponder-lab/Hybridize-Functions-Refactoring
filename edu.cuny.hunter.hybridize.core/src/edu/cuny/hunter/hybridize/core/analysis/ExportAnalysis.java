@@ -358,6 +358,8 @@ public class ExportAnalysis {
 	 * @return True iff the receiver points to something.
 	 */
 	private boolean addConcreteFunctionReceiver(CGNode node, DefUse defUse, int value, Set<InstanceKey> into) {
+		// TODO: Follow the concrete function's value instead once the engine gives a `get_concrete_function` result one
+		// (https://github.com/wala/ML/issues/1433).
 		return defUse.getDef(value) instanceof PythonInvokeInstruction call
 				&& GET_CONCRETE_FUNCTION.equals(this.memberName(node, defUse, call.getUse(0)))
 				&& defUse.getDef(call.getUse(0)) instanceof PythonPropertyRead read && this.addPointsTo(node, read.getObjectRef(), into);

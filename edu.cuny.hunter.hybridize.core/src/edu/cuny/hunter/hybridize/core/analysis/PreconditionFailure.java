@@ -542,6 +542,7 @@ public enum PreconditionFailure {
 	 * stored on an object saved whole is part of the exported object rather than a signature, and is not refused for it.
 	 *
 	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352">Issue 1352</a>
+	 * @see <a href="https://github.com/wala/ML/issues/1433">wala/ML issue 1433</a>
 	 */
 	IS_SAVED_MODEL_SIGNATURE(51);
 
