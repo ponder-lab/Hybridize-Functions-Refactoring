@@ -117,6 +117,7 @@ import org.python.pydev.ast.interpreter_managers.InterpreterInfo;
 import org.python.pydev.ast.interpreter_managers.InterpreterManagersAPI;
 import org.python.pydev.ast.interpreter_managers.PythonInterpreterManager;
 import org.python.pydev.core.CorePlugin;
+import org.python.pydev.core.ICodeCompletionASTManager;
 import org.python.pydev.core.IGrammarVersionProvider;
 import org.python.pydev.core.IInterpreterInfo;
 import org.python.pydev.core.IInterpreterManager;
@@ -21818,6 +21819,108 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 						.map(d -> NodeUtils.getRepresentationString(d.getFunctionDef())).collect(toSet()));
 
 		assertEquals(Set.of("add_one"), names);
+	}
+
+	/**
+	 * Test for #1360. A call whose resolution fails inside PyDev, with a {@link RuntimeException} or a {@link StackOverflowError}, is left
+	 * out of the calls and logged like an unresolved call, and the collection goes on: the calls nested in its arguments, and the calls
+	 * after it, are still collected.
+	 */
+	@Test
+	public void testCalls5() throws Exception {
+		RuntimeException runtimeException = new RuntimeException("Error when getting assign completions for: A");
+		StackOverflowError stackOverflowError = new StackOverflowError();
+
+		edu.cuny.hunter.hybridize.core.utils.Util.CallResolver resolver = (call, moduleName, file, selection, nature, monitor) -> {
+			String name = NodeUtils.getFullRepresentationString(call.func);
+
+			if (name.equals("add_one"))
+				throw runtimeException;
+
+			if (name.equals("add_two"))
+				throw stackOverflowError;
+
+			return Util.getFullyQualifiedName(call, moduleName, file, selection, nature, monitor);
+		};
+
+		ILog utilLog = getLog(edu.cuny.hunter.hybridize.core.utils.Util.class);
+		List<IStatus> captured = new ArrayList<>();
+		ILogListener listener = (status, plugin) -> captured.add(status);
+		utilLog.addLogListener(listener);
+		Map<String, Set<String>> calls;
+
+		try {
+			calls = this.inProject(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A"))),
+					project -> edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, resolver, new NullProgressMonitor()));
+		} finally {
+			utilLog.removeLogListener(listener);
+		}
+
+		assertEquals(Map.of("A.add_three", Set.of("add_three"), "A.add_four", Set.of("add_four")), calls);
+
+		List<IStatus> unresolved = captured.stream().filter(s -> s.getSeverity() == IStatus.INFO)
+				.filter(s -> s.getMessage().startsWith("Can't determine FQN of function call expression: ")).toList();
+
+		assertTrue("The call whose resolution threw a RuntimeException must be logged with it: " + unresolved,
+				unresolved.stream().anyMatch(s -> s.getMessage().contains("add_one") && s.getException() == runtimeException));
+		assertTrue("The call whose resolution overflowed the stack must be logged with the error: " + unresolved,
+				unresolved.stream().anyMatch(s -> s.getMessage().contains("add_two") && s.getException() == stackOverflowError));
+	}
+
+	/**
+	 * Test for #1360. A lookup that lost its answer to PyDev's completion server stops the collection of calls, rather than leaving only
+	 * its call unresolved, as it stops the analysis (#1121).
+	 */
+	@Test
+	public void testCalls6() throws Exception {
+		edu.cuny.hunter.hybridize.core.utils.Util.CallResolver resolver = (call, moduleName, file, selection, nature, monitor) -> {
+			throw new LostPyDevAnswerError("definition", selection.getSelectedText(), moduleName, file, nature.getProject());
+		};
+
+		assertThrows(LostPyDevAnswerError.class, () -> this.inProject(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A"))),
+				project -> edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, resolver, new NullProgressMonitor())));
+	}
+
+	/**
+	 * Test for #1360. When PyDev hasn't restored a project's modules, the wait for them ends at its bound, or when it's interrupted, and is
+	 * logged, rather than letting every call's resolution fail on the missing modules unnoticed.
+	 */
+	@Test
+	public void testCalls7() throws Exception {
+		ILog utilLog = getLog(edu.cuny.hunter.hybridize.core.utils.Util.class);
+		List<IStatus> captured = new ArrayList<>();
+		ILogListener listener = (status, plugin) -> captured.add(status);
+
+		this.inProject(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A"))), project -> {
+			PythonNature nature = PythonNature.getPythonNature(project);
+			assertTrue("The restored modules are found at once.", edu.cuny.hunter.hybridize.core.utils.Util.waitForAstManager(nature, 0));
+
+			ICodeCompletionASTManager astManager = nature.getAstManager();
+			nature.setAstManager(null);
+			utilLog.addLogListener(listener);
+
+			try {
+				long start = System.currentTimeMillis();
+				assertFalse("Missing modules end the wait at its bound.",
+						edu.cuny.hunter.hybridize.core.utils.Util.waitForAstManager(nature, 300));
+				assertTrue("The wait lasts until its bound.", System.currentTimeMillis() - start >= 300);
+
+				Thread.currentThread().interrupt();
+				assertFalse("Missing modules end an interrupted wait.",
+						edu.cuny.hunter.hybridize.core.utils.Util.waitForAstManager(nature, 60_000));
+				assertTrue("The interrupt is kept.", Thread.interrupted());
+			} finally {
+				utilLog.removeLogListener(listener);
+				nature.setAstManager(astManager);
+			}
+
+			return null;
+		});
+
+		long warnings = captured.stream().filter(s -> s.getSeverity() == IStatus.WARNING)
+				.filter(s -> s.getMessage().startsWith("PyDev hasn't restored the modules of project: ")).count();
+
+		assertEquals("Each ended wait must be logged: " + captured, 2, warnings);
 	}
 
 	/**
