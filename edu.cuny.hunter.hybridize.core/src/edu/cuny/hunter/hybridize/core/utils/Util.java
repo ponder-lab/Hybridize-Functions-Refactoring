@@ -241,26 +241,16 @@ public class Util {
 
 				@Override
 				public Object visitCall(Call call) throws Exception {
-					PySelection selection = null;
-
 					try {
-						selection = getSelection(call.func, document);
+						PySelection selection = getSelection(call.func, document);
 						String fqn = getFullyQualifiedName(call, moduleName, file, selection, nature, progress.split(0));
 						calls.computeIfAbsent(fqn, k -> new TreeSet<>()).add(NodeUtils.getFullRepresentationString(call.func));
 					} catch (AmbiguousDeclaringModuleException | NoDeclaringModuleException | NoTextSelectionException
 							| BadLocationException e) {
-						String selectedText = null;
-
-						try {
-							if (selection != null)
-								selectedText = selection.getSelectedText();
-						} catch (BadLocationException e1) {
-							LOG.info("Can't get selected text for selection: " + selection, e1);
-						}
-
-						LOG.info(String.format(
-								"Can't determine FQN of function call expression: %s in selection: %s, module: %s, file: %s, and project: %s.",
-								NodeUtils.getFullRepresentationString(call), selectedText, moduleName, file, pythonFile.getProject()), e);
+						LOG.info(
+								String.format("Can't determine FQN of function call expression: %s, module: %s, file: %s, and project: %s.",
+										NodeUtils.getFullRepresentationString(call), moduleName, file, pythonFile.getProject()),
+								e);
 					}
 
 					return super.visitCall(call);
