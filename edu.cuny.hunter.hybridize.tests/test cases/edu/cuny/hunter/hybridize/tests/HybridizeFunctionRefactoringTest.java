@@ -51,6 +51,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -170,6 +171,7 @@ import edu.cuny.hunter.hybridize.core.analysis.Information;
 import edu.cuny.hunter.hybridize.core.analysis.InputSignature;
 import edu.cuny.hunter.hybridize.core.analysis.LayerBuildShape;
 import edu.cuny.hunter.hybridize.core.analysis.LostPyDevAnswerError;
+import edu.cuny.hunter.hybridize.core.analysis.NoDeclaringModuleException;
 import edu.cuny.hunter.hybridize.core.analysis.Parameter;
 import edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure;
 import edu.cuny.hunter.hybridize.core.analysis.PreconditionSuccess;
@@ -180,6 +182,7 @@ import edu.cuny.hunter.hybridize.core.analysis.Transformation;
 import edu.cuny.hunter.hybridize.core.analysis.Util;
 import edu.cuny.hunter.hybridize.core.refactorings.HybridizeFunctionRefactoringProcessor;
 import edu.cuny.hunter.hybridize.core.utils.RefactoringAvailabilityTester;
+import edu.cuny.hunter.hybridize.core.utils.Util.CollectedCalls;
 
 @SuppressWarnings("restriction")
 public class HybridizeFunctionRefactoringTest extends RefactoringTest {
@@ -21758,7 +21761,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 */
 	@Test
 	public void testCalls() throws Exception {
-		Map<String, Set<String>> calls = this.getCalls(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A"))));
+		Map<String, Set<String>> calls = this.getCalls(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A")))).calls();
 
 		assertEquals(Map.of("A.Model", Set.of("Model"), "A.add_one", Set.of("add_one"), "A.inference",
 				Set.of("model.inference", "self.inference"), "A.main", Set.of("main")), calls);
@@ -21767,7 +21770,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	/**
 	 * Test for #1354. A call whose target can't be resolved, whether it names nothing defined, is an attribute of an object of unknown
 	 * type, or calls an expression with no name (a subscript), is left out of the calls and logged, and the collection goes on: the calls
-	 * nested in an unresolved call's arguments, and the calls after it, are still collected.
+	 * nested in an unresolved call's arguments, and the calls after it, are still collected. Each outcome is counted (#1360).
 	 */
 	@Test
 	public void testCalls2() throws Exception {
@@ -21775,15 +21778,18 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		List<IStatus> captured = new ArrayList<>();
 		ILogListener listener = (status, plugin) -> captured.add(status);
 		utilLog.addLogListener(listener);
-		Map<String, Set<String>> calls;
+		CollectedCalls collected;
 
 		try {
-			calls = this.getCalls(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A"))));
+			collected = this.getCalls(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A"))));
 		} finally {
 			utilLog.removeLogListener(listener);
 		}
 
-		assertEquals(Map.of("A.add_one", Set.of("add_one"), "A.unresolved", Set.of("unresolved")), calls);
+		assertEquals(Map.of("A.add_one", Set.of("add_one"), "A.unresolved", Set.of("unresolved")), collected.calls());
+		assertEquals("`add_one(...)` and `unresolved(...)` are resolved.", 2, collected.resolved());
+		assertEquals("`undefined_function()`, `[add_one][0](...)`, and `text.count(...)` are unresolved.", 3, collected.unresolved());
+		assertEquals("No resolution fails on an error.", 0, collected.skippedOnError());
 
 		Set<String> unresolved = captured.stream().filter(s -> s.getSeverity() == IStatus.INFO).map(IStatus::getMessage)
 				.filter(m -> m.startsWith("Can't determine FQN of function call expression: ")).collect(toSet());
@@ -21802,7 +21808,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	@Test
 	public void testCalls3() throws Exception {
 		Path a = getAbsolutePath(this.getInputTestFileName("A"));
-		Map<String, Set<String>> calls = this.getCalls(Map.of("A.py", a, "B.py", a.resolveSibling("B.txt")));
+		Map<String, Set<String>> calls = this.getCalls(Map.of("A.py", a, "B.py", a.resolveSibling("B.txt"))).calls();
 
 		assertEquals(Map.of("A.add_one", Set.of("add_one")), calls);
 	}
@@ -21823,8 +21829,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 	/**
 	 * Test for #1360. A call whose resolution fails inside PyDev, with a {@link RuntimeException} or a {@link StackOverflowError}, is left
-	 * out of the calls and logged like an unresolved call, and the collection goes on: the calls nested in its arguments, and the calls
-	 * after it, are still collected.
+	 * out of the calls and logged as a warning, and the collection goes on: the calls nested in its arguments, and the calls after it, are
+	 * still collected.
 	 */
 	@Test
 	public void testCalls5() throws Exception {
@@ -21851,20 +21857,20 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 		try {
 			calls = this.inProject(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A"))),
-					project -> edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, resolver, new NullProgressMonitor()));
+					project -> edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, resolver, new NullProgressMonitor()).calls());
 		} finally {
 			utilLog.removeLogListener(listener);
 		}
 
 		assertEquals(Map.of("A.add_three", Set.of("add_three"), "A.add_four", Set.of("add_four")), calls);
 
-		List<IStatus> unresolved = captured.stream().filter(s -> s.getSeverity() == IStatus.INFO)
-				.filter(s -> s.getMessage().startsWith("Can't determine FQN of function call expression: ")).toList();
+		List<IStatus> skipped = captured.stream().filter(s -> s.getSeverity() == IStatus.WARNING)
+				.filter(s -> s.getMessage().startsWith("Left out function call expression: ")).toList();
 
-		assertTrue("The call whose resolution threw a RuntimeException must be logged with it: " + unresolved,
-				unresolved.stream().anyMatch(s -> s.getMessage().contains("add_one") && s.getException() == runtimeException));
-		assertTrue("The call whose resolution overflowed the stack must be logged with the error: " + unresolved,
-				unresolved.stream().anyMatch(s -> s.getMessage().contains("add_two") && s.getException() == stackOverflowError));
+		assertTrue("The call whose resolution threw a RuntimeException must be logged with it: " + skipped,
+				skipped.stream().anyMatch(s -> s.getMessage().contains("add_one") && s.getException() == runtimeException));
+		assertTrue("The call whose resolution overflowed the stack must be logged with the error: " + skipped,
+				skipped.stream().anyMatch(s -> s.getMessage().contains("add_two") && s.getException() == stackOverflowError));
 	}
 
 	/**
@@ -21900,10 +21906,10 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 			utilLog.addLogListener(listener);
 
 			try {
-				long start = System.currentTimeMillis();
+				long start = System.nanoTime();
 				assertFalse("Missing modules end the wait at its bound.",
 						edu.cuny.hunter.hybridize.core.utils.Util.waitForAstManager(nature, 300));
-				assertTrue("The wait lasts until its bound.", System.currentTimeMillis() - start >= 300);
+				assertTrue("The wait lasts until its bound.", System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(300));
 
 				Thread.currentThread().interrupt();
 				assertFalse("Missing modules end an interrupted wait.",
@@ -21924,13 +21930,82 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Test for #1360. Each call expression's outcome is counted: resolved, left unresolved, or skipped on an error. A call skipped on an
+	 * error is logged as a warning naming the error's class, since the error may be a bug of our own and the call is then a caller missing
+	 * downstream, while an unresolved call stays informational. Two expressions calling the same target count twice, though they're one
+	 * entry of the calls.
+	 */
+	@Test
+	public void testCalls8() throws Exception {
+		IllegalStateException runtimeException = new IllegalStateException("Error when getting assign completions for: A");
+		StackOverflowError stackOverflowError = new StackOverflowError();
+		NoDeclaringModuleException noDeclaringModuleException = new NoDeclaringModuleException("add_three");
+
+		edu.cuny.hunter.hybridize.core.utils.Util.CallResolver resolver = (call, moduleName, file, selection, nature, monitor) -> {
+			String name = NodeUtils.getFullRepresentationString(call.func);
+
+			if (name.equals("add_one"))
+				throw runtimeException;
+
+			if (name.equals("add_two"))
+				throw stackOverflowError;
+
+			if (name.equals("add_three"))
+				throw noDeclaringModuleException;
+
+			return Util.getFullyQualifiedName(call, moduleName, file, selection, nature, monitor);
+		};
+
+		ILog utilLog = getLog(edu.cuny.hunter.hybridize.core.utils.Util.class);
+		List<IStatus> captured = new ArrayList<>();
+		ILogListener listener = (status, plugin) -> captured.add(status);
+		utilLog.addLogListener(listener);
+		CollectedCalls collected;
+
+		try {
+			collected = this.inProject(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A"))),
+					project -> edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, resolver, new NullProgressMonitor()));
+		} finally {
+			utilLog.removeLogListener(listener);
+		}
+
+		assertEquals(Map.of("A.add_four", Set.of("add_four"), "A.add_five", Set.of("add_five")), collected.calls());
+		assertEquals("`add_four(3)` and both calls of `add_five` are resolved.", 3, collected.resolved());
+		assertEquals("`add_three(2)` is unresolved.", 1, collected.unresolved());
+		assertEquals("`add_one(1)` and `add_two(...)` are skipped on an error.", 2, collected.skippedOnError());
+
+		List<IStatus> skipped = captured.stream().filter(s -> s.getMessage().startsWith("Left out function call expression: ")).toList();
+
+		assertEquals("Each call skipped on an error must be logged once: " + skipped, 2, skipped.size());
+		assertTrue("A call skipped on an error must be a warning: " + skipped,
+				skipped.stream().allMatch(s -> s.getSeverity() == IStatus.WARNING));
+		assertTrue("The warning must name the RuntimeException's class: " + skipped,
+				skipped.stream()
+						.anyMatch(s -> s.getMessage().contains("add_one")
+								&& s.getMessage().endsWith("skipped after java.lang.IllegalStateException.")
+								&& s.getException() == runtimeException));
+		assertTrue("The warning must name the StackOverflowError's class: " + skipped,
+				skipped.stream()
+						.anyMatch(s -> s.getMessage().contains("add_two")
+								&& s.getMessage().endsWith("skipped after java.lang.StackOverflowError.")
+								&& s.getException() == stackOverflowError));
+
+		List<IStatus> unresolved = captured.stream()
+				.filter(s -> s.getMessage().startsWith("Can't determine FQN of function call expression: ")).toList();
+
+		assertEquals("Only the unresolved call is logged as unresolved: " + unresolved, 1, unresolved.size());
+		assertEquals("An unresolved call stays informational.", IStatus.INFO, unresolved.get(0).getSeverity());
+		assertSame("The unresolved call is logged with its exception.", noDeclaringModuleException, unresolved.get(0).getException());
+	}
+
+	/**
 	 * Collects the resolved calls of a new workspace project holding the given files, as the evaluator does headlessly.
 	 *
 	 * @param files The project's files, each name in the project mapped to the file whose contents it gets.
-	 * @return The project's resolved call expressions, keyed by their targets' fully qualified names.
+	 * @return The project's resolved call expressions, keyed by their targets' fully qualified names, with the count of each outcome.
 	 * @throws Exception If the project can't be set up or its calls can't be collected.
 	 */
-	private Map<String, Set<String>> getCalls(Map<String, Path> files) throws Exception {
+	private CollectedCalls getCalls(Map<String, Path> files) throws Exception {
 		return this.inProject(files, project -> edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, new NullProgressMonitor()));
 	}
 
