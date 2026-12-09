@@ -705,6 +705,116 @@ class ResolvedCallsJoinTest(unittest.TestCase):
         self.assertEqual(functions[0]["resolved calls shared"], "")
 
 
+class ModuleSuffixesTest(unittest.TestCase):
+    def test_each_suffix_on_a_package_boundary_is_counted_per_module(self):
+        suffixes = join.module_suffixes(["a.b.resize", "a.c.resize", "resize"])
+        self.assertEqual(suffixes["resize"], 3)
+        self.assertEqual(suffixes["b.resize"], 1)
+        self.assertEqual(suffixes["a.b.resize"], 1)
+        self.assertNotIn("esize", suffixes)
+
+
+class ShortModuleNameTest(unittest.TestCase):
+    """PyDev may spell a callee's module by a dot-suffix of it, which counts only when it is unique."""
+
+    FILES = {
+        "models/core/tf_models/abstract_model.py": "AbstractModel.train_step",
+        "tf_image/core/bboxes/resize.py": "Resizer.resize",
+        "tf_image/core/masks/resize.py": "Resizer.resize",
+    }
+    SUBJECT = {"repo": "r", "sha": "s", "kind": "signature", "roots": ["."]}
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.run = os.path.join(self.directory.name, "run")
+        self.checkout = os.path.join(self.directory.name, "checkout")
+        os.makedirs(self.run)
+        for path, qualname in self.FILES.items():
+            os.makedirs(os.path.join(self.checkout, os.path.dirname(path)))
+            klass, name = qualname.split(".")
+            with open(os.path.join(self.checkout, path), "w") as f:
+                f.write(f"class {klass}:\n    def {name}(self, x):\n        pass\n")
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def join(self, *callees):
+        """Each function's ``(resolved calls, ambiguous short names)``, keyed by its file."""
+        write(
+            self.run,
+            "calls.csv",
+            ["subject", "callee", "expr"],
+            [["s", c, "e"] for c in callees],
+        )
+        records = [
+            {
+                "file": path,
+                "qualname": qualname,
+                "definition_ordinal": 1,
+                "def_line": 2,
+                "stripped_first_line": 2,
+                "stripped_def_line": 2,
+                "signature_form": "keyword",
+                "removed_source": "[tf.TensorSpec([2])]",
+                "decorator_callee": "tf.function",
+                "other_arguments": [],
+                "relaxation": {},
+            }
+            for path, qualname in self.FILES.items()
+        ]
+        functions, _, _ = join.join_subject(
+            self.SUBJECT, records, self.run, self.checkout
+        )
+        return {
+            r["relative path"]: (r["resolved calls"], r["ambiguous short names"])
+            for r in functions
+        }
+
+    def test_a_unique_basename_counts_both_forms(self):
+        model = "models/core/tf_models/abstract_model.py"
+        self.assertEqual(
+            self.join("models.core.tf_models.abstract_model.train_step")[model], (1, 0)
+        )
+        self.assertEqual(
+            self.join(
+                "models.core.tf_models.abstract_model.train_step",
+                "abstract_model.train_step",
+            )[model],
+            (2, 0),
+        )
+
+    def test_a_file_with_no_function_still_shares_a_basename(self):
+        # Every analyzed file counts, not only those holding a decorated function.
+        os.makedirs(os.path.join(self.checkout, "legacy"))
+        with open(os.path.join(self.checkout, "legacy", "abstract_model.py"), "w"):
+            pass
+        counts = self.join("abstract_model.train_step")
+        self.assertEqual(counts["models/core/tf_models/abstract_model.py"], (0, 1))
+
+    def test_a_shared_basename_matches_neither_and_is_ambiguous(self):
+        counts = self.join("resize.resize")
+        self.assertEqual(counts["tf_image/core/bboxes/resize.py"], (0, 1))
+        self.assertEqual(counts["tf_image/core/masks/resize.py"], (0, 1))
+
+    def test_a_unique_intermediate_suffix_counts(self):
+        counts = self.join(
+            "bboxes.resize.resize", "tf_models.abstract_model.train_step"
+        )
+        self.assertEqual(counts["tf_image/core/bboxes/resize.py"], (1, 0))
+        self.assertEqual(counts["tf_image/core/masks/resize.py"], (0, 0))
+        self.assertEqual(counts["models/core/tf_models/abstract_model.py"], (1, 0))
+
+    def test_the_root_relative_form_counts_though_its_basename_is_shared(self):
+        counts = self.join("tf_image.core.bboxes.resize.resize")
+        self.assertEqual(counts["tf_image/core/bboxes/resize.py"], (1, 0))
+        self.assertEqual(counts["tf_image/core/masks/resize.py"], (0, 0))
+
+    def test_a_suffix_off_a_package_boundary_never_matches(self):
+        counts = self.join("odel.train_step", "_model.train_step", "esize.resize")
+        for path in self.FILES:
+            self.assertEqual(counts[path], (0, 0))
+
+
 class GroundTruthIdentityTest(unittest.TestCase):
     def record(self, file, ordinal):
         return {"file": file, "qualname": "f", "definition_ordinal": ordinal}
