@@ -1,6 +1,5 @@
 package edu.cuny.hunter.hybridize.core.utils;
 
-import static edu.cuny.hunter.hybridize.core.analysis.Util.getFullyQualifiedName;
 import static edu.cuny.hunter.hybridize.core.analysis.Util.getSelection;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.stream.Collectors.toList;
@@ -16,6 +15,7 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -176,12 +176,47 @@ public class Util {
 	}
 
 	/**
+	 * How long {@link #getCalls(IResource, IProgressMonitor)} waits for PyDev to restore the modules of each project it collects calls
+	 * from, in milliseconds.
+	 */
+	private static final long AST_MANAGER_TIMEOUT = 60_000;
+
+	/**
+	 * How often {@link #waitForAstManager(PythonNature, long)} checks whether PyDev has restored a project's modules, in milliseconds.
+	 */
+	private static final long AST_MANAGER_POLL_INTERVAL = 100;
+
+	/**
+	 * Resolves the target of a call expression to its fully qualified name.
+	 */
+	@FunctionalInterface
+	public interface CallResolver {
+
+		/**
+		 * Returns the fully qualified name of the given call's target.
+		 *
+		 * @param call The call expression whose target to resolve.
+		 * @param moduleName The name of the module containing the call.
+		 * @param file The file containing the module.
+		 * @param selection The selection of the expression called.
+		 * @param nature The nature of the file's project.
+		 * @param monitor The progress monitor to use.
+		 * @return The fully qualified name of the call's target.
+		 * @throws BadLocationException On a parsing error.
+		 * @throws AmbiguousDeclaringModuleException If the target's declaring module is ambiguous.
+		 * @throws NoDeclaringModuleException If the target's declaring module can't be found.
+		 */
+		String resolve(Call call, String moduleName, File file, PySelection selection, IPythonNature nature, IProgressMonitor monitor)
+				throws BadLocationException, AmbiguousDeclaringModuleException, NoDeclaringModuleException;
+	}
+
+	/**
 	 * Returns the call expressions under the given resource whose targets PyDev resolves, keyed by each target's fully qualified name, as
 	 * {@link edu.cuny.hunter.hybridize.core.analysis.Util#getFullyQualifiedName(SimpleNode, String, File, PySelection, IPythonNature, IProgressMonitor)}
 	 * spells it. Each name maps to the source text of the expressions called, without their arguments. The resource's Python files are
 	 * found as {@link #getFunctionDefinitions(IResource)} finds them, without the UI navigator, so this works headlessly (e.g., the
 	 * evaluator) as well as in the IDE. Every call expression of each file is visited, including those at module level. A call whose target
-	 * can't be resolved is left out and logged.
+	 * can't be resolved, including one whose resolution fails inside PyDev, is left out and logged.
 	 *
 	 * @param resource The resource (project, folder, or file) to search.
 	 * @param monitor The progress monitor to use.
@@ -192,28 +227,79 @@ public class Util {
 	 */
 	public static Map<String, Set<String>> getCalls(IResource resource, IProgressMonitor monitor)
 			throws ExecutionException, CoreException, IOException {
+		return getCalls(resource, edu.cuny.hunter.hybridize.core.analysis.Util::getFullyQualifiedName, monitor);
+	}
+
+	/**
+	 * Returns the call expressions under the given resource whose targets the given resolver resolves, as
+	 * {@link #getCalls(IResource, IProgressMonitor)} does with PyDev's resolution. Before collecting, it waits, up to a bound, for PyDev to
+	 * restore the modules of each project holding the files, since PyDev restores them in a job of its own and its resolution fails without
+	 * them.
+	 *
+	 * @param resource The resource (project, folder, or file) to search.
+	 * @param resolver The resolver of each call's target.
+	 * @param monitor The progress monitor to use.
+	 * @return The resolved call expressions, keyed by their targets' fully qualified names, in order.
+	 * @throws ExecutionException If a file can't be parsed or its calls can't be visited.
+	 * @throws CoreException If a file or folder can't be read.
+	 * @throws IOException If a file's contents can't be read.
+	 */
+	public static Map<String, Set<String>> getCalls(IResource resource, CallResolver resolver, IProgressMonitor monitor)
+			throws ExecutionException, CoreException, IOException {
 		Set<IFile> pythonFiles = getPythonSourceFiles(resource);
 		SubMonitor progress = SubMonitor.convert(monitor, "Collecting calls.", pythonFiles.size());
 		Map<String, Set<String>> ret = new TreeMap<>();
 
+		pythonFiles.stream().map(Util::getPythonNature).filter(Objects::nonNull).distinct()
+				.forEach(nature -> waitForAstManager(nature, AST_MANAGER_TIMEOUT));
+
 		for (IFile pythonFile : pythonFiles)
-			collectCalls(pythonFile, ret, progress.split(1));
+			collectCalls(pythonFile, resolver, ret, progress.split(1));
 
 		return ret;
 	}
 
 	/**
-	 * Adds the call expressions of the given Python file whose targets PyDev resolves to the given map, keyed by each target's fully
-	 * qualified name.
+	 * Waits, up to the given time, for PyDev to restore the modules of the given nature's project. PyDev restores them in a job of its own
+	 * once the nature is created or its paths change, and its definition lookups fail until it's done. If the modules still aren't restored
+	 * when the wait ends, whether by timing out or by an interrupt, it's logged.
+	 *
+	 * @param nature The nature whose modules to wait for.
+	 * @param timeout How long to wait, in milliseconds.
+	 * @return True iff the nature's modules are restored.
+	 */
+	public static boolean waitForAstManager(PythonNature nature, long timeout) {
+		long deadline = System.currentTimeMillis() + timeout;
+
+		try {
+			while (nature.getAstManager() == null && System.currentTimeMillis() < deadline)
+				Thread.sleep(AST_MANAGER_POLL_INTERVAL);
+		} catch (InterruptedException _) {
+			Thread.currentThread().interrupt();
+		}
+
+		if (nature.getAstManager() != null)
+			return true;
+
+		LOG.warn(String.format("PyDev hasn't restored the modules of project: %s after waiting up to %d ms; its calls may not resolve.",
+				nature.getProject(), timeout));
+		return false;
+	}
+
+	/**
+	 * Adds the call expressions of the given Python file whose targets the given resolver resolves to the given map, keyed by each target's
+	 * fully qualified name. A call whose resolution throws a {@link RuntimeException} or a {@link StackOverflowError}, as PyDev's
+	 * definition search may, is left out and logged, like an unresolved call.
 	 *
 	 * @param pythonFile The Python file to search.
+	 * @param resolver The resolver of each call's target.
 	 * @param calls The map from a target's fully qualified name to the expressions that call it, to add to.
 	 * @param monitor The progress monitor to use.
 	 * @throws ExecutionException If the file can't be parsed or its calls can't be visited.
 	 * @throws CoreException If the file can't be read.
 	 * @throws IOException If the file's contents can't be read.
 	 */
-	private static void collectCalls(IFile pythonFile, Map<String, Set<String>> calls, IProgressMonitor monitor)
+	private static void collectCalls(IFile pythonFile, CallResolver resolver, Map<String, Set<String>> calls, IProgressMonitor monitor)
 			throws ExecutionException, CoreException, IOException {
 		IDocument document = getDocument(pythonFile);
 		File file = getFile(pythonFile);
@@ -243,10 +329,12 @@ public class Util {
 				public Object visitCall(Call call) throws Exception {
 					try {
 						PySelection selection = getSelection(call.func, document);
-						String fqn = getFullyQualifiedName(call, moduleName, file, selection, nature, progress.split(0));
+						String fqn = resolver.resolve(call, moduleName, file, selection, nature, progress.split(0));
 						calls.computeIfAbsent(fqn, k -> new TreeSet<>()).add(NodeUtils.getFullRepresentationString(call.func));
 					} catch (AmbiguousDeclaringModuleException | NoDeclaringModuleException | NoTextSelectionException
-							| BadLocationException e) {
+							| BadLocationException | RuntimeException | StackOverflowError e) {
+						// A failure inside PyDev's definition search, e.g., a missing AST manager or a completion recursion, leaves
+						// only this call unresolved (issue 1360). Any other error, such as a LostPyDevAnswerError, propagates.
 						LOG.info(
 								String.format("Can't determine FQN of function call expression: %s, module: %s, file: %s, and project: %s.",
 										NodeUtils.getFullRepresentationString(call), moduleName, file, pythonFile.getProject()),
