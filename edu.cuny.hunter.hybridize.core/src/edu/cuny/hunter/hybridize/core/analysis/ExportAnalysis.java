@@ -50,6 +50,10 @@ import com.ibm.wala.util.collections.Iterator2Iterable;
  * An object exported whole exports the functions reachable through its fields, which covers its methods, its attributes, and objects it
  * holds as attributes, such as submodules. A layer that a functional Keras model reaches only through its graph of inputs and outputs is
  * not among its fields, so its functions are not found.
+ * <p>
+ * The functions a save call's {@code signatures} exports, as its value, as an entry of a container it is, or through a concrete function
+ * one of them gives, are also kept apart ({@link #isSignature}): TensorFlow builds a serving signature only from a {@code tf.function}, so
+ * such a function must stay hybrid (issue 1352).
  */
 public class ExportAnalysis {
 
@@ -102,6 +106,13 @@ public class ExportAnalysis {
 	/** The values exported as functions: a SavedModel's {@code signatures}, and the functions a concrete-function conversion was given. */
 	private final Set<InstanceKey> exportedFunctions = new HashSet<>();
 
+	/**
+	 * The values a save call's {@code signatures} exports as functions: the argument itself, and the receiver of the
+	 * {@code get_concrete_function} call defining it or an entry of a container literal written at the call. A subset of
+	 * {@link #exportedFunctions} once the scan ends.
+	 */
+	private final Set<InstanceKey> signatureFunctions = new HashSet<>();
+
 	/** The exported {@code signatures} containers, whose elements are exported functions too. */
 	private final Set<InstanceKey> exportedContainers = new HashSet<>();
 
@@ -120,6 +131,12 @@ public class ExportAnalysis {
 
 	/** The types of the functions stored on a possibly exported object ({@link #possiblyExportedObjects}). */
 	private final Set<String> possiblyExportedFunctionTypes = new HashSet<>();
+
+	/**
+	 * The types of the functions a save call's {@code signatures} exports, resolved once after the scan as {@link #exportedFunctionTypes}
+	 * is, from {@link #signatureFunctions} and the elements of the exported containers.
+	 */
+	private final Set<String> signatureFunctionTypes = new HashSet<>();
 
 	/** Whether some explicit export call's exported argument points to nothing the analysis can see, so what it exports is unknown. */
 	private boolean unresolved;
@@ -157,8 +174,13 @@ public class ExportAnalysis {
 	 * made on finds the possibly exported functions.
 	 */
 	private void resolveTypes() {
+		this.exportedFunctions.addAll(this.signatureFunctions);
+
 		for (InstanceKey instance : this.exportedFunctions)
 			this.exportedFunctionTypes.add(typeName(instance.concreteType().getReference()));
+
+		for (InstanceKey instance : this.signatureFunctions)
+			this.signatureFunctionTypes.add(typeName(instance.concreteType().getReference()));
 
 		if (this.exportedFunctions.isEmpty() && this.exportedContainers.isEmpty() && this.exportedObjects.isEmpty()
 				&& this.possiblyExportedObjects.isEmpty())
@@ -172,8 +194,12 @@ public class ExportAnalysis {
 
 		for (InstanceKey function : this.exportedFunctions)
 			for (InstanceFieldPointerKey field : fields.getOrDefault(function, List.of()))
-				if (field instanceof InstanceFieldKey named && FUNC_FIELD.equals(named.getField().getName().toString()))
-					this.addValueTypes(field);
+				if (field instanceof InstanceFieldKey named && FUNC_FIELD.equals(named.getField().getName().toString())) {
+					this.addValueTypes(field, this.exportedFunctionTypes);
+
+					if (this.signatureFunctions.contains(function))
+						this.addValueTypes(field, this.signatureFunctionTypes);
+				}
 
 		for (InstanceKey container : this.exportedContainers) {
 			List<InstanceFieldPointerKey> entries = fields.getOrDefault(container, List.of());
@@ -184,9 +210,13 @@ public class ExportAnalysis {
 			if (!literal && entries.isEmpty())
 				this.unresolved = true;
 
-			for (InstanceFieldPointerKey field : entries)
-				if (!this.addValueTypes(field) && !literal)
+			// Every exported container is a `signatures` argument or one of its values, so its entries are signatures too.
+			for (InstanceFieldPointerKey field : entries) {
+				this.addValueTypes(field, this.signatureFunctionTypes);
+
+				if (!this.addValueTypes(field, this.exportedFunctionTypes) && !literal)
 					this.unresolved = true;
+			}
 		}
 
 		// A function stored on an object saved whole is exported with it: a method of its class, inherited ones included, which the front
@@ -218,16 +248,17 @@ public class ExportAnalysis {
 	}
 
 	/**
-	 * Records the types of what a field points to as exported function types.
+	 * Records the types of what a field points to.
 	 *
 	 * @param field The field.
+	 * @param into The set of types to add to.
 	 * @return True iff the field points to anything.
 	 */
-	private boolean addValueTypes(PointerKey field) {
+	private boolean addValueTypes(PointerKey field, Set<String> into) {
 		boolean any = false;
 
 		for (InstanceKey value : this.pointerAnalysis.getPointsToSet(field)) {
-			this.exportedFunctionTypes.add(typeName(value.concreteType().getReference()));
+			into.add(typeName(value.concreteType().getReference()));
 			any = true;
 		}
 
@@ -270,7 +301,7 @@ public class ExportAnalysis {
 
 			if (funcs != -1)
 				for (int element : elementValues(defUse, funcs))
-					if (!this.addConcreteFunctionReceiver(node, defUse, element))
+					if (!this.addConcreteFunctionReceiver(node, defUse, element, this.exportedFunctions))
 						this.unresolved = true;
 		}
 	}
@@ -290,7 +321,7 @@ public class ExportAnalysis {
 			return;
 
 		Set<InstanceKey> containers = new HashSet<>(this.exportedContainers);
-		this.addPointsToAndElements(node, signatures, this.exportedFunctions);
+		this.addPointsToAndElements(node, signatures, this.signatureFunctions);
 		Set<Integer> elements = elementValues(defUse, signatures);
 
 		// A container literal allocated and written here has its entries resolved one by one below. One received from elsewhere, even if
@@ -301,7 +332,7 @@ public class ExportAnalysis {
 					this.literalContainers.add(container);
 
 		for (int element : elements)
-			if (!this.addConcreteFunctionReceiver(node, defUse, element) && !this.pointsToAnything(node, element))
+			if (!this.addConcreteFunctionReceiver(node, defUse, element, this.signatureFunctions) && !this.pointsToAnything(node, element))
 				this.unresolved = true;
 	}
 
@@ -323,13 +354,15 @@ public class ExportAnalysis {
 	 * @param node The node.
 	 * @param defUse The node's def-use information.
 	 * @param value The value.
+	 * @param into The set to add to.
 	 * @return True iff the receiver points to something.
 	 */
-	private boolean addConcreteFunctionReceiver(CGNode node, DefUse defUse, int value) {
+	private boolean addConcreteFunctionReceiver(CGNode node, DefUse defUse, int value, Set<InstanceKey> into) {
+		// TODO: Follow the concrete function's value instead once the engine gives a `get_concrete_function` result one
+		// (https://github.com/wala/ML/issues/1433).
 		return defUse.getDef(value) instanceof PythonInvokeInstruction call
 				&& GET_CONCRETE_FUNCTION.equals(this.memberName(node, defUse, call.getUse(0)))
-				&& defUse.getDef(call.getUse(0)) instanceof PythonPropertyRead read
-				&& this.addPointsTo(node, read.getObjectRef(), this.exportedFunctions);
+				&& defUse.getDef(call.getUse(0)) instanceof PythonPropertyRead read && this.addPointsTo(node, read.getObjectRef(), into);
 	}
 
 	/**
@@ -483,6 +516,20 @@ public class ExportAnalysis {
 			return Boolean.TRUE;
 
 		return this.unresolved || this.possiblyExportedFunctionTypes.contains(name) ? null : Boolean.FALSE;
+	}
+
+	/**
+	 * Whether a function is exported as a serving signature: its own object, or a {@code tf.function} wrapping it, is passed as a save
+	 * call's {@code signatures}, as an entry of a container passed there, or as the receiver of a {@code get_concrete_function} call whose
+	 * result is either. TensorFlow builds a signature only from a {@code tf.function}, so removing such a function's decorator makes the
+	 * save raise (issue 1352). Unlike {@link #isExported}, a function stored on an object saved whole is not a signature, and a
+	 * {@code signatures} value that points to nothing the analysis can see makes no function one.
+	 *
+	 * @param functionType The type of the function's own object, i.e., its declaring-class reference.
+	 * @return True iff the function is found exported as a signature.
+	 */
+	boolean isSignature(TypeReference functionType) {
+		return this.signatureFunctionTypes.contains(typeName(functionType));
 	}
 
 	/**
