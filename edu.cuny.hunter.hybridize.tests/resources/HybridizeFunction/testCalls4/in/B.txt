@@ -1,0 +1,7 @@
+# Deliberately not Python: the dedent below matches no enclosing indentation, so
+# PyDev's lexer rejects the file and its parser produces no AST. The test copies
+# this file into the project as B.py; it isn't a .py file here so that black,
+# which can't parse it either, doesn't read it.
+def f():
+        return 1
+    return 2

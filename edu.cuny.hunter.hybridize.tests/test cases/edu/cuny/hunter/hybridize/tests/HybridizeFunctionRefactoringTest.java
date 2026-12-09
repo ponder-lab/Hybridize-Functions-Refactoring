@@ -21747,6 +21747,20 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Test for #1354. The function definitions of a workspace project are found by the same parser the calls are collected with, without
+	 * the UI navigator, and a file that doesn't parse contributes none.
+	 */
+	@Test
+	public void testCalls4() throws Exception {
+		Path a = getAbsolutePath(this.getInputTestFileName("A"));
+		Set<String> names = this.inProject(Map.of("A.py", a, "B.py", a.resolveSibling("B.txt")),
+				project -> edu.cuny.hunter.hybridize.core.utils.Util.getFunctionDefinitions(project).stream()
+						.map(d -> NodeUtils.getRepresentationString(d.getFunctionDef())).collect(toSet()));
+
+		assertEquals(Set.of("add_one"), names);
+	}
+
+	/**
 	 * Collects the resolved calls of a new workspace project holding the given files, as the evaluator does headlessly.
 	 *
 	 * @param files The project's files, each name in the project mapped to the file whose contents it gets.
@@ -21754,6 +21768,38 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * @throws Exception If the project can't be set up or its calls can't be collected.
 	 */
 	private Map<String, Set<String>> getCalls(Map<String, Path> files) throws Exception {
+		return this.inProject(files, project -> edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, new NullProgressMonitor()));
+	}
+
+	/**
+	 * A computation over a workspace project.
+	 *
+	 * @param <T> The type of the computation's result.
+	 */
+	@FunctionalInterface
+	private interface ProjectFunction<T> {
+
+		/**
+		 * Computes a result from the given project.
+		 *
+		 * @param project The project to compute from.
+		 * @return The result.
+		 * @throws Exception If the result can't be computed.
+		 */
+		T apply(IProject project) throws Exception;
+	}
+
+	/**
+	 * Applies the given function to a new workspace project holding the given files, as the evaluator sees them headlessly, then deletes
+	 * the project.
+	 *
+	 * @param <T> The type of the function's result.
+	 * @param files The project's files, each name in the project mapped to the file whose contents it gets.
+	 * @param function The function to apply to the project.
+	 * @return The function's result.
+	 * @throws Exception If the project can't be set up or the function fails.
+	 */
+	private <T> T inProject(Map<String, Path> files, ProjectFunction<T> function) throws Exception {
 		IWorkspace workspace = ResourcesPlugin.getWorkspace();
 		IProject project = workspace.getRoot().getProject(this.getName());
 		project.create(new NullProgressMonitor());
@@ -21778,7 +21824,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 			assertNotNull("The project's modules must be restored.", projectNature.getAstManager());
 
-			return edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, new NullProgressMonitor());
+			return function.apply(project);
 		} finally {
 			project.delete(true, true, new NullProgressMonitor());
 		}
