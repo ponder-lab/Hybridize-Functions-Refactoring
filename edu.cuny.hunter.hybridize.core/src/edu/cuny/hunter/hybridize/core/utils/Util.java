@@ -16,9 +16,11 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.core.commands.ExecutionException;
 import org.eclipse.core.resources.IContainer;
@@ -177,9 +179,9 @@ public class Util {
 
 	/**
 	 * How long {@link #getCalls(IResource, IProgressMonitor)} waits for PyDev to restore the modules of each project it collects calls
-	 * from, in milliseconds.
+	 * from, in milliseconds. The evaluator waits as long for each project it evaluates before looking anything up.
 	 */
-	private static final long AST_MANAGER_TIMEOUT = 60_000;
+	public static final long AST_MANAGER_TIMEOUT = 60_000;
 
 	/**
 	 * How often {@link #waitForAstManager(PythonNature, long)} checks whether PyDev has restored a project's modules, in milliseconds.
@@ -187,7 +189,8 @@ public class Util {
 	private static final long AST_MANAGER_POLL_INTERVAL = 100;
 
 	/**
-	 * Resolves the target of a call expression to its fully qualified name.
+	 * Resolves the target of a call expression to its fully qualified name. This is a seam for tests, which supply a resolver that fails as
+	 * PyDev's may; {@link #getCalls(IResource, IProgressMonitor)}, which resolves with PyDev, is the production entry point.
 	 */
 	@FunctionalInterface
 	public interface CallResolver {
@@ -211,21 +214,77 @@ public class Util {
 	}
 
 	/**
+	 * The call expressions collected under a resource, with the count of each outcome of resolving their targets.
+	 *
+	 * @param calls The resolved call expressions, keyed by their targets' fully qualified names, in order. Each name maps to the source
+	 *        text of the expressions called, without their arguments.
+	 * @param resolved The number of call expressions whose targets were resolved, each of which is in {@code calls}.
+	 * @param unresolved The number of call expressions whose targets couldn't be resolved, e.g., since their declaring modules are
+	 *        ambiguous or can't be found.
+	 * @param skippedOnError The number of call expressions left out since their resolution threw a {@link RuntimeException} or a
+	 *        {@link StackOverflowError}.
+	 * @param astManagerWait The outcome of waiting, before collecting, for PyDev to restore the modules of the projects holding the files
+	 *        collected from: they're ready iff every project's are, and the time waited is the sum. It's empty if there's no Python file to
+	 *        collect from, so nothing was waited for.
+	 */
+	public record CollectedCalls(Map<String, Set<String>> calls, int resolved, int unresolved, int skippedOnError,
+			Optional<AstManagerWait> astManagerWait) {
+	}
+
+	/**
+	 * The outcome of waiting for PyDev to restore a project's modules.
+	 *
+	 * @param ready True iff the modules were restored when the wait ended.
+	 * @param elapsedMillis How long the wait lasted, in milliseconds.
+	 */
+	public record AstManagerWait(boolean ready, long elapsedMillis) {
+
+		/** The outcome for a project that wasn't waited for. */
+		public static final AstManagerWait NOT_WAITED = new AstManagerWait(false, 0);
+
+		/**
+		 * Returns the outcome of this wait followed by the given later one: the modules are ready as the later wait found them, and the
+		 * time waited is both waits'.
+		 *
+		 * @param later The wait that came after this one.
+		 * @return The outcome of both waits.
+		 */
+		public AstManagerWait then(AstManagerWait later) {
+			return new AstManagerWait(later.ready(), this.elapsedMillis() + later.elapsedMillis());
+		}
+	}
+
+	/**
+	 * The running count of each outcome of resolving the targets of call expressions.
+	 */
+	private static final class CallCounts {
+
+		/** The number of call expressions whose targets were resolved. */
+		int resolved;
+
+		/** The number of call expressions whose targets couldn't be resolved. */
+		int unresolved;
+
+		/** The number of call expressions left out since their resolution threw an error. */
+		int skippedOnError;
+	}
+
+	/**
 	 * Returns the call expressions under the given resource whose targets PyDev resolves, keyed by each target's fully qualified name, as
 	 * {@link edu.cuny.hunter.hybridize.core.analysis.Util#getFullyQualifiedName(SimpleNode, String, File, PySelection, IPythonNature, IProgressMonitor)}
 	 * spells it. Each name maps to the source text of the expressions called, without their arguments. The resource's Python files are
 	 * found as {@link #getFunctionDefinitions(IResource)} finds them, without the UI navigator, so this works headlessly (e.g., the
 	 * evaluator) as well as in the IDE. Every call expression of each file is visited, including those at module level. A call whose target
-	 * can't be resolved, including one whose resolution fails inside PyDev, is left out and logged.
+	 * can't be resolved, including one whose resolution fails inside PyDev, is left out, logged, and counted.
 	 *
 	 * @param resource The resource (project, folder, or file) to search.
 	 * @param monitor The progress monitor to use.
-	 * @return The resolved call expressions, keyed by their targets' fully qualified names, in order.
+	 * @return The resolved call expressions, keyed by their targets' fully qualified names, in order, with the count of each outcome.
 	 * @throws ExecutionException If a file can't be parsed or its calls can't be visited.
 	 * @throws CoreException If a file or folder can't be read.
 	 * @throws IOException If a file's contents can't be read.
 	 */
-	public static Map<String, Set<String>> getCalls(IResource resource, IProgressMonitor monitor)
+	public static CollectedCalls getCalls(IResource resource, IProgressMonitor monitor)
 			throws ExecutionException, CoreException, IOException {
 		return getCalls(resource, edu.cuny.hunter.hybridize.core.analysis.Util::getFullyQualifiedName, monitor);
 	}
@@ -239,24 +298,36 @@ public class Util {
 	 * @param resource The resource (project, folder, or file) to search.
 	 * @param resolver The resolver of each call's target.
 	 * @param monitor The progress monitor to use.
-	 * @return The resolved call expressions, keyed by their targets' fully qualified names, in order.
+	 * @return The resolved call expressions, keyed by their targets' fully qualified names, in order, with the count of each outcome.
 	 * @throws ExecutionException If a file can't be parsed or its calls can't be visited.
 	 * @throws CoreException If a file or folder can't be read.
 	 * @throws IOException If a file's contents can't be read.
 	 */
-	public static Map<String, Set<String>> getCalls(IResource resource, CallResolver resolver, IProgressMonitor monitor)
+	public static CollectedCalls getCalls(IResource resource, CallResolver resolver, IProgressMonitor monitor)
 			throws ExecutionException, CoreException, IOException {
 		Set<IFile> pythonFiles = getPythonSourceFiles(resource);
 		SubMonitor progress = SubMonitor.convert(monitor, "Collecting calls.", pythonFiles.size());
 		Map<String, Set<String>> ret = new TreeMap<>();
+		CallCounts counts = new CallCounts();
 
-		pythonFiles.stream().map(Util::getPythonNature).filter(Objects::nonNull).distinct()
-				.forEach(nature -> waitForAstManager(nature, AST_MANAGER_TIMEOUT));
+		// A cheap guard: the evaluator already waits for each project it evaluates before looking anything up.
+		List<PythonNature> natures = pythonFiles.stream().map(Util::getPythonNature).filter(Objects::nonNull).distinct().toList();
+		boolean ready = true;
+		long elapsedMillis = 0;
+
+		for (PythonNature nature : natures) {
+			AstManagerWait wait = waitForAstManager(nature, AST_MANAGER_TIMEOUT);
+			ready &= wait.ready();
+			elapsedMillis += wait.elapsedMillis();
+		}
+
+		Optional<AstManagerWait> astManagerWait = natures.isEmpty() ? Optional.empty()
+				: Optional.of(new AstManagerWait(ready, elapsedMillis));
 
 		for (IFile pythonFile : pythonFiles)
-			collectCalls(pythonFile, resolver, ret, progress.split(1));
+			collectCalls(pythonFile, resolver, ret, counts, progress.split(1));
 
-		return ret;
+		return new CollectedCalls(ret, counts.resolved, counts.unresolved, counts.skippedOnError, astManagerWait);
 	}
 
 	/**
@@ -266,41 +337,46 @@ public class Util {
 	 *
 	 * @param nature The nature whose modules to wait for.
 	 * @param timeout How long to wait, in milliseconds.
-	 * @return True iff the nature's modules are restored.
+	 * @return Whether the nature's modules are restored, and how long the wait lasted.
 	 */
-	public static boolean waitForAstManager(PythonNature nature, long timeout) {
-		long deadline = System.currentTimeMillis() + timeout;
+	public static AstManagerWait waitForAstManager(PythonNature nature, long timeout) {
+		long start = System.nanoTime();
+		long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeout);
 
 		try {
-			while (nature.getAstManager() == null && System.currentTimeMillis() < deadline)
+			while (nature.getAstManager() == null && System.nanoTime() - start < timeoutNanos)
 				Thread.sleep(AST_MANAGER_POLL_INTERVAL);
 		} catch (InterruptedException _) {
 			Thread.currentThread().interrupt();
 		}
 
-		if (nature.getAstManager() != null)
-			return true;
+		boolean ready = nature.getAstManager() != null;
+		AstManagerWait ret = new AstManagerWait(ready, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
 
-		LOG.warn(String.format("PyDev hasn't restored the modules of project: %s after waiting up to %d ms; its calls may not resolve.",
-				nature.getProject(), timeout));
-		return false;
+		if (!ready)
+			LOG.warn(String.format("PyDev hasn't restored the modules of project: %s after waiting up to %d ms; its calls may not resolve.",
+					nature.getProject(), timeout));
+
+		return ret;
 	}
 
 	/**
 	 * Adds the call expressions of the given Python file whose targets the given resolver resolves to the given map, keyed by each target's
-	 * fully qualified name. A call whose resolution throws a {@link RuntimeException} or a {@link StackOverflowError}, as PyDev's
-	 * definition search may, is left out and logged, like an unresolved call.
+	 * fully qualified name, and counts each call's outcome in the given counts. An unresolved call is left out and logged. A call whose
+	 * resolution throws a {@link RuntimeException} or a {@link StackOverflowError}, as PyDev's definition search may, is left out and
+	 * logged as a warning naming the error, since the error may as well be a bug of our own, and the call is a caller missing downstream.
 	 *
 	 * @param pythonFile The Python file to search.
 	 * @param resolver The resolver of each call's target.
 	 * @param calls The map from a target's fully qualified name to the expressions that call it, to add to.
+	 * @param counts The count of each outcome, to add to.
 	 * @param monitor The progress monitor to use.
 	 * @throws ExecutionException If the file can't be parsed or its calls can't be visited.
 	 * @throws CoreException If the file can't be read.
 	 * @throws IOException If the file's contents can't be read.
 	 */
-	private static void collectCalls(IFile pythonFile, CallResolver resolver, Map<String, Set<String>> calls, IProgressMonitor monitor)
-			throws ExecutionException, CoreException, IOException {
+	private static void collectCalls(IFile pythonFile, CallResolver resolver, Map<String, Set<String>> calls, CallCounts counts,
+			IProgressMonitor monitor) throws ExecutionException, CoreException, IOException {
 		IDocument document = getDocument(pythonFile);
 		File file = getFile(pythonFile);
 		String moduleName = getModuleName(pythonFile);
@@ -331,14 +407,24 @@ public class Util {
 						PySelection selection = getSelection(call.func, document);
 						String fqn = resolver.resolve(call, moduleName, file, selection, nature, progress.split(0));
 						calls.computeIfAbsent(fqn, k -> new TreeSet<>()).add(NodeUtils.getFullRepresentationString(call.func));
+						++counts.resolved;
 					} catch (AmbiguousDeclaringModuleException | NoDeclaringModuleException | NoTextSelectionException
-							| BadLocationException | RuntimeException | StackOverflowError e) {
-						// A failure inside PyDev's definition search, e.g., a missing AST manager or a completion recursion, leaves
-						// only this call unresolved (issue 1360). Any other error, such as a LostPyDevAnswerError, propagates.
+							| BadLocationException e) {
+						++counts.unresolved;
 						LOG.info(
 								String.format("Can't determine FQN of function call expression: %s, module: %s, file: %s, and project: %s.",
 										NodeUtils.getFullRepresentationString(call), moduleName, file, pythonFile.getProject()),
 								e);
+					} catch (RuntimeException | StackOverflowError e) {
+						// A failure inside PyDev's definition search, e.g., a missing AST manager or a completion recursion, leaves
+						// only this call out (issue 1360). Any other error, such as a LostPyDevAnswerError, propagates. Since a
+						// RuntimeException may as well be a bug of our own, and the call is then a caller missing downstream, it's a
+						// warning.
+						++counts.skippedOnError;
+						LOG.warn(String.format(
+								"Left out function call expression: %s, module: %s, file: %s, and project: %s; skipped after %s.",
+								NodeUtils.getFullRepresentationString(call), moduleName, file, pythonFile.getProject(),
+								e.getClass().getName()), e);
 					}
 
 					return super.visitCall(call);
