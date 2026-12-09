@@ -24,6 +24,7 @@ Every function receives exactly one outcome:
 import ast
 import csv
 import os
+import posixpath
 import re
 
 import spec
@@ -63,6 +64,7 @@ COLUMNS = {
         "arity inferred",
         "dimension rows",
         "resolved calls",
+        "resolved calls shared",
         "text callers",
         "trim",
     ],
@@ -242,14 +244,73 @@ def text_callers(checkout, qualname, def_file, def_line):
     return count
 
 
-def resolved_calls(call_rows, qualname):
-    """Count ``calls.csv`` rows whose ``callee`` (PyDev's fully qualified name of the call target) ends
-    in this function's qualified name at a dot boundary. PyDev's module prefix is not compared, since
-    it need not spell the module the way the evaluator's ``module`` column does."""
+def module_name(relative_path, roots):
+    """The dotted module name PyDev gives the file at ``relative_path`` under the source ``roots``, both
+    relative to the checkout (``.`` for the checkout itself), or None if no root names it.
+
+    The name is the path relative to a root that contains it, without ``.py``, with ``/`` read as ``.``
+    and a trailing ``__init__`` dropped, as Python does. A root under which a component holds a
+    character PyDev rejects in a module name (``-``, a space, ``.`` or ``+``) names nothing. When roots
+    nest, more than one names the file, and PyDev takes the shortest name, the one the deepest root
+    gives.
+    """
+    path = posixpath.normpath(relative_path.replace(os.sep, "/"))
+    if not path.endswith(".py"):
+        return None
+    names = []
+    for root in roots:
+        root = posixpath.normpath(root.replace(os.sep, "/"))
+        if root == ".":
+            relative = path
+        elif path.startswith(root + "/"):
+            relative = path[len(root) + 1 :]
+        else:
+            continue
+        parts = relative[: -len(".py")].split("/")
+        if parts[-1] == "__init__":
+            parts.pop()
+        if not parts or any(not p or any(c in p for c in "- .+") for p in parts):
+            continue
+        names.append(".".join(parts))
+    return min(names, key=len) if names else None
+
+
+def resolved_calls(call_rows, qualname, module=None):
+    """Count ``calls.csv`` rows whose ``callee`` names this function.
+
+    ``callee`` is PyDev's fully qualified name of the call target: its module and its BARE name, so a
+    method ``C.m`` in module ``a.b`` is called as ``a.b.m``. A row counts when the callee ends in the
+    function's qualified name at a dot boundary, where PyDev's module prefix is not compared, since it
+    need not spell the module the way the evaluator's ``module`` column does. That never matches a
+    qualified name with more than one component, so for those a row also counts when the callee is
+    ``module`` (see :func:`module_name`) followed by the bare name. Where the module defines that bare
+    name more than once, this also counts a namesake's calls (see :func:`defines_more_than_once`).
+    """
+    names = set()
+    if module and "." in qualname:
+        names.add(module + "." + qualname.rsplit(".", 1)[-1])
     return sum(
         1
         for row in call_rows
-        if row["callee"] == qualname or row["callee"].endswith("." + qualname)
+        if row["callee"] == qualname
+        or row["callee"].endswith("." + qualname)
+        or row["callee"] in names
+    )
+
+
+def defines_more_than_once(tree, qualname):
+    """Whether the module ``tree`` holds more than one ``def`` of the function's bare name, at any
+    nesting. Then :func:`resolved_calls` cannot tell its calls from those of its namesakes.
+    """
+    name = qualname.rsplit(".", 1)[-1]
+    return (
+        sum(
+            1
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == name
+        )
+        > 1
     )
 
 
@@ -399,6 +460,7 @@ def join_subject(
     failures = _by_key(read_rows(run_dir, "failed_preconditions.csv"))
     names = precondition_names()
     trim = trim or {}
+    trees = {}  # each stripped file's module, parsed once
     function_rows, parameter_rows, axis_rows = [], [], []
 
     by_location = {
@@ -464,7 +526,13 @@ def join_subject(
         text = text_callers(
             checkout, record["qualname"], record["file"], record["def_line"]
         )
-        resolved = resolved_calls(calls, record["qualname"])
+        if record["file"] not in trees:
+            with open(os.path.join(checkout, record["file"]), "rb") as f:
+                trees[record["file"]] = ast.parse(f.read())
+        resolved = resolved_calls(
+            calls, record["qualname"], module_name(record["file"], subject["roots"])
+        )
+        shared = defines_more_than_once(trees[record["file"]], record["qualname"])
         absence = sorted({r["absence reason"] for r in absences.get(key, [])})
 
         also = ""
@@ -543,6 +611,7 @@ def join_subject(
                 "arity inferred": "" if inferred is None else len(inferred),
                 "dimension rows": len(dimension_rows),
                 "resolved calls": resolved,
+                "resolved calls shared": shared,
                 "text callers": text,
                 "trim": trim.get("note", ""),
             }
