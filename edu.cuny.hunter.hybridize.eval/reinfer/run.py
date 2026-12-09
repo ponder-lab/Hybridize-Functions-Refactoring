@@ -14,14 +14,17 @@ Usage::
 
 A subject's trim is part of its manifest entry: ``sparse`` (the paths of the fix commit to analyze,
 for a repository too large to analyze whole), ``caller_scope_complete`` (whether that trim is complete
-for caller search), ``exclude`` (top-level paths to leave out) and a ``trim_note``. ``--config`` holds only
+for caller search), ``exclude`` (top-level paths to leave out), ``truncate`` (files of the analyzed copy
+cut to a prefix of their lines) and a ``trim_note``. ``--config`` holds only
 what is local to one machine, keyed by manifest path: a ``source`` checkout to copy in place of the
 one under ``--subjects-dir``.
 """
 
 import argparse
+import ast
 import csv
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -194,6 +197,7 @@ TRIM_FIELDS = {
     "sparse": "sparse",
     "caller_scope_complete": "caller_scope_complete",
     "exclude": "exclude",
+    "truncate": "truncate",
     "trim_note": "note",
 }
 
@@ -222,6 +226,8 @@ def trim_of(subject, local):
             raise RuntimeError(
                 f"{subject['path']}: {field} must be a non-empty list of strings, not {value!r}"
             )
+    if "truncate" in trim:
+        check_truncate(subject, trim["truncate"])
     for field, kind in (("caller_scope_complete", bool), ("note", str)):
         if field in trim and not isinstance(trim[field], kind):
             raise RuntimeError(
@@ -229,6 +235,83 @@ def trim_of(subject, local):
             )
     trim.update(local)
     return trim
+
+
+def check_truncate(subject, value):
+    """Refuse a ``truncate`` that is not a non-empty map of relative paths to a last line of at least 1."""
+    if not (isinstance(value, dict) and value):
+        raise RuntimeError(
+            f"{subject['path']}: truncate must be a non-empty object of paths to lines, not {value!r}"
+        )
+    for path, line in value.items():
+        if not (isinstance(path, str) and path):
+            raise RuntimeError(
+                f"{subject['path']}: truncate's paths must be non-empty strings, not {path!r}"
+            )
+        if os.path.isabs(path) or path.startswith(("/", "\\")):
+            raise RuntimeError(
+                f"{subject['path']}: truncate's path {path!r} must be relative to the analyzed copy"
+            )
+        if ".." in re.split(r"[/\\]", path):
+            raise RuntimeError(
+                f"{subject['path']}: truncate's path {path!r} must not have a '..' component"
+            )
+        # A bool is an int to Python, but not a line.
+        if isinstance(line, bool) or not isinstance(line, int) or line < 1:
+            raise RuntimeError(
+                f"{subject['path']}: truncate's last line kept for {path} must be an integer of at "
+                f"least 1, not {line!r}"
+            )
+
+
+def lines_of(data):
+    """``data`` split after each ``b"\\n"``, each line keeping its own ending, so that joining a prefix
+    of them gives the file's own bytes, a CRLF ending included."""
+    parts = data.split(b"\n")
+    return [p + b"\n" for p in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+
+
+def truncate_copy(subject, work, truncate):
+    """Cut each file ``truncate`` names in the analyzed copy ``work`` to its first lines, and say what
+    was cut.
+
+    A path is relative to ``work``, the root the manifest's per-function ``file`` keys are relative
+    to. Only the copy is written: a file that is, or lies under, a symbolic link is refused, since
+    writing through one could reach the checkout. A file that is missing, has fewer lines than the
+    last line kept, or whose kept prefix does not parse under this interpreter is refused.
+    """
+    applied = {}
+    root = os.path.realpath(work)
+    for relative, last in sorted(truncate.items()):
+        path = os.path.join(work, relative)
+        refuse = f"{subject['path']}: cannot truncate {relative} to {last} lines"
+        if not os.path.lexists(path):
+            raise RuntimeError(f"{refuse}: the analyzed copy has no such file")
+        if os.path.realpath(path) != os.path.join(root, os.path.normpath(relative)):
+            raise RuntimeError(f"{refuse}: it is or lies under a symbolic link")
+        if not os.path.isfile(path):
+            raise RuntimeError(f"{refuse}: it is not a regular file")
+        with open(path, "rb") as f:
+            data = f.read()
+        lines = lines_of(data)
+        if len(lines) < last:
+            raise RuntimeError(f"{refuse}: it has only {len(lines)} lines")
+        kept = b"".join(lines[:last])
+        try:
+            ast.parse(kept, filename=relative)
+        except (SyntaxError, ValueError) as error:
+            raise RuntimeError(
+                f"{refuse}: the kept lines do not parse: {error}"
+            ) from None
+        with open(path, "wb") as f:
+            f.write(kept)
+        applied[relative] = {
+            "lines kept": last,
+            "original lines": len(lines),
+            "original sha256": hashlib.sha256(data).hexdigest(),
+            "kept sha256": hashlib.sha256(kept).hexdigest(),
+        }
+    return applied
 
 
 def strip_subject(subject, work):
@@ -241,6 +324,27 @@ def strip_subject(subject, work):
             record["file"] = file
             records.append(record)
     return records
+
+
+def analyzed_copy(subject, source, work, trim):
+    """Copy ``source`` to ``work``, truncate the copy's files, then strip it.
+
+    Returns the trim to record, which is the declared trim plus, for a ``truncate``, what was cut
+    under ``truncate_applied``, and the strip records.
+    """
+    prepare(
+        subject,
+        source,
+        work,
+        exclude=trim.get("exclude", ()),
+        sparse=trim.get("sparse", ()),
+    )
+    if "truncate" in trim:
+        trim = {
+            **trim,
+            "truncate_applied": truncate_copy(subject, work, trim["truncate"]),
+        }
+    return trim, strip_subject(subject, work)
 
 
 def project_name(work):
@@ -456,14 +560,7 @@ def main(argv=None):
         out = os.path.join(arguments.out, subject["path"])
         work = os.path.join(out, subject["path"])
         os.makedirs(out)
-        prepare(
-            subject,
-            source,
-            work,
-            exclude=trim.get("exclude", ()),
-            sparse=trim.get("sparse", ()),
-        )
-        records = strip_subject(subject, work)
+        trim, records = analyzed_copy(subject, source, work, trim)
         with open(os.path.join(out, "strip.json"), "w") as f:
             json.dump(records, f, indent=1)
         with open(os.path.join(out, "taken-under.json"), "w") as f:
