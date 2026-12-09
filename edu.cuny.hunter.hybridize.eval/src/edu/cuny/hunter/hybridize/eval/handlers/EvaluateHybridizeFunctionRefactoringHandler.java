@@ -1,13 +1,6 @@
 package edu.cuny.hunter.hybridize.eval.handlers;
 
-import static edu.cuny.hunter.hybridize.core.analysis.Util.getFullyQualifiedName;
-import static edu.cuny.hunter.hybridize.core.analysis.Util.getSelection;
 import static edu.cuny.hunter.hybridize.core.utils.Util.createHybridizeFunctionRefactoring;
-import static edu.cuny.hunter.hybridize.core.utils.Util.getDocument;
-import static edu.cuny.hunter.hybridize.core.utils.Util.getFile;
-import static edu.cuny.hunter.hybridize.core.utils.Util.getModuleName;
-import static edu.cuny.hunter.hybridize.core.utils.Util.getPythonNature;
-import static org.eclipse.core.runtime.IProgressMonitor.UNKNOWN;
 import static org.eclipse.core.runtime.Platform.getLog;
 import static org.python.pydev.plugin.nature.PythonNature.PYTHON_NATURE_ID;
 
@@ -48,8 +41,6 @@ import org.eclipse.core.runtime.NullProgressMonitor;
 import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.SubMonitor;
 import org.eclipse.core.runtime.jobs.Job;
-import org.eclipse.jface.text.BadLocationException;
-import org.eclipse.jface.text.IDocument;
 import org.eclipse.jface.viewers.ISelection;
 import org.eclipse.jface.viewers.IStructuredSelection;
 import org.eclipse.ltk.core.refactoring.Change;
@@ -58,30 +49,19 @@ import org.eclipse.ltk.core.refactoring.RefactoringStatusEntry;
 import org.eclipse.ltk.core.refactoring.participants.ProcessorBasedRefactoring;
 import org.eclipse.ui.ISources;
 import org.eclipse.ui.handlers.HandlerUtil;
-import org.python.pydev.core.IPythonNature;
-import org.python.pydev.core.docutils.PySelection;
-import org.python.pydev.navigator.elements.PythonNode;
 import org.python.pydev.navigator.elements.PythonSourceFolder;
-import org.python.pydev.outline.ParsedItem;
-import org.python.pydev.parser.jython.SimpleNode;
-import org.python.pydev.parser.jython.ast.Call;
-import org.python.pydev.parser.jython.ast.VisitorBase;
-import org.python.pydev.parser.visitors.NodeUtils;
-import org.python.pydev.parser.visitors.scope.ASTEntryWithChildren;
+import org.python.pydev.plugin.nature.PythonNature;
 
 import com.google.common.collect.Sets;
 import com.google.common.collect.Sets.SetView;
 
 import edu.cuny.citytech.refactoring.common.core.TimeCollector;
 import edu.cuny.citytech.refactoring.common.eval.handlers.EvaluateRefactoringHandler;
-import edu.cuny.hunter.hybridize.core.analysis.AmbiguousDeclaringModuleException;
 import edu.cuny.hunter.hybridize.core.analysis.DepthLimitedPoint;
 import edu.cuny.hunter.hybridize.core.analysis.Function;
 import edu.cuny.hunter.hybridize.core.analysis.Function.HybridizationParameters;
 import edu.cuny.hunter.hybridize.core.analysis.InputSignature;
 import edu.cuny.hunter.hybridize.core.analysis.LostPyDevAnswerError;
-import edu.cuny.hunter.hybridize.core.analysis.NoDeclaringModuleException;
-import edu.cuny.hunter.hybridize.core.analysis.NoTextSelectionException;
 import edu.cuny.hunter.hybridize.core.analysis.Parameter;
 import edu.cuny.hunter.hybridize.core.analysis.Parameter.TensorTypeDimensionRow;
 import edu.cuny.hunter.hybridize.core.analysis.PreconditionSuccess;
@@ -89,6 +69,8 @@ import edu.cuny.hunter.hybridize.core.analysis.Refactoring;
 import edu.cuny.hunter.hybridize.core.analysis.Transformation;
 import edu.cuny.hunter.hybridize.core.refactorings.HybridizeFunctionRefactoringProcessor;
 import edu.cuny.hunter.hybridize.core.utils.Util;
+import edu.cuny.hunter.hybridize.core.utils.Util.AstManagerWait;
+import edu.cuny.hunter.hybridize.core.utils.Util.CollectedCalls;
 import edu.cuny.hunter.hybridize.eval.config.EvaluationOption;
 
 public class EvaluateHybridizeFunctionRefactoringHandler extends EvaluateRefactoringHandler {
@@ -124,6 +106,17 @@ public class EvaluateHybridizeFunctionRefactoringHandler extends EvaluateRefacto
 	private static final String CALL_CSV_FILENAME = "calls.csv";
 
 	private static final String[] CALLS_HEADER = { "subject", "callee", "expr" };
+
+	/**
+	 * One row per project whose calls are collected (issue 1360): how many of its call expressions were resolved, left unresolved, and
+	 * skipped on an error, so that a drop in {@code calls.csv} is visible without the log, and whether PyDev had restored its modules when
+	 * they were collected, so that calls left unresolved for want of them can be told from a project with none to resolve. Kept apart from
+	 * {@code calls.csv} and {@code results.csv}, whose headers downstream readers match exactly.
+	 */
+	private static final String CALLS_SUMMARY_CSV_FILENAME = "calls_summary.csv";
+
+	private static final String[] CALLS_SUMMARY_HEADER = { "subject", "resolved calls", "unresolved calls", "calls skipped on error",
+			"ast manager ready", "ast manager wait ms" };
 
 	private static final String BLOCKED_PARAMETERS_CSV_FILENAME = "blocked_parameters.csv";
 
@@ -307,6 +300,7 @@ public class EvaluateHybridizeFunctionRefactoringHandler extends EvaluateRefacto
 						buildAttributeColumnNames("refactoring", "severity", "code", "message"));
 				CSVPrinter decoratorPrinter = createCSVPrinter(DECORATOR_CSV_FILENAME, buildAttributeColumnNames("decorator"));
 				CSVPrinter callPrinter = createCSVPrinter(CALL_CSV_FILENAME, CALLS_HEADER);
+				CSVPrinter callsSummaryPrinter = createCSVPrinter(CALLS_SUMMARY_CSV_FILENAME, CALLS_SUMMARY_HEADER);
 				CSVPrinter blockedParametersPrinter = createCSVPrinter(BLOCKED_PARAMETERS_CSV_FILENAME,
 						buildAttributeColumnNames("param index", "param name", "absence reason"));
 				CSVPrinter tensorSpecsPrinter = createCSVPrinter(TENSOR_SPECS_CSV_FILENAME,
@@ -323,6 +317,18 @@ public class EvaluateHybridizeFunctionRefactoringHandler extends EvaluateRefacto
 						new String[] { "subject", "method", "value number", "call string length" });
 				CSVPrinter skippedScriptsPrinter = createCSVPrinter(SKIPPED_SCRIPTS_CSV_FILENAME, new String[] { "subject", "script" });) {
 			writeReadme();
+
+			// PyDev restores each project's modules in a job of its own once the project is imported or opened, and its lookups fail
+			// until it's done (issue 1360). Wait for each project here, before any lookup, rather than leaving it to whichever lookup
+			// happens to come first.
+			Map<IProject, AstManagerWait> astManagerWaits = new HashMap<>();
+
+			for (IProject project : pythonProjects) {
+				PythonNature nature = PythonNature.getPythonNature(project);
+
+				if (nature != null)
+					astManagerWaits.put(project, Util.waitForAstManager(nature, Util.AST_MANAGER_TIMEOUT));
+			}
 
 			if (BUILD_WORKSPACE) {
 				// build the workspace.
@@ -346,7 +352,8 @@ public class EvaluateHybridizeFunctionRefactoringHandler extends EvaluateRefacto
 
 					// calls.
 					if (Boolean.getBoolean(EvaluationOption.OUTPUT_CALLS.key()))
-						printCalls(callPrinter, project, monitor.slice(IProgressMonitor.UNKNOWN));
+						printCalls(callPrinter, callsSummaryPrinter, project,
+								astManagerWaits.getOrDefault(project, AstManagerWait.NOT_WAITED), monitor.slice(IProgressMonitor.UNKNOWN));
 
 					// set up analysis for single project.
 					int targetedCfaDepth = getTargetedCfaDepth(project);
@@ -636,83 +643,33 @@ public class EvaluateHybridizeFunctionRefactoringHandler extends EvaluateRefacto
 		}
 	}
 
-	private static void printCalls(CSVPrinter printer, IProject project, IProgressMonitor monitor)
-			throws IOException, ExecutionException, CoreException {
-		SubMonitor progress = SubMonitor.convert(monitor, "Printing calls.", UNKNOWN);
-		Set<PythonNode> pythonNodes = Util.getPythonNodes(project);
-		progress.setWorkRemaining(pythonNodes.size());
-		Map<String, Set<String>> fqnToExprs = new HashMap<>();
+	/**
+	 * Prints a row for each resolved call expression of the given project: its target's fully qualified name and the expression called.
+	 * Prints, too, a row counting the project's call expressions that were resolved, left unresolved, and skipped on an error, with whether
+	 * PyDev had restored the project's modules when they were collected and how long it was waited for in all.
+	 *
+	 * @param printer The printer to print the resolved call expressions to.
+	 * @param summaryPrinter The printer to print the counts to.
+	 * @param project The project whose calls to print.
+	 * @param earlierWait The outcome of waiting for PyDev to restore the project's modules before evaluating it.
+	 * @param monitor The progress monitor to use.
+	 * @throws IOException If a row can't be printed or a file's contents can't be read.
+	 * @throws ExecutionException If a file can't be parsed or its calls can't be visited.
+	 * @throws CoreException If a file or folder can't be read.
+	 */
+	private static void printCalls(CSVPrinter printer, CSVPrinter summaryPrinter, IProject project, AstManagerWait earlierWait,
+			IProgressMonitor monitor) throws IOException, ExecutionException, CoreException {
+		CollectedCalls collected = Util.getCalls(project, monitor);
 
-		for (PythonNode pythonNode : pythonNodes) {
-			String moduleName = getModuleName(pythonNode);
-			File file = getFile(pythonNode);
-			IDocument document = getDocument(pythonNode);
-			IPythonNature nature = getPythonNature(pythonNode);
+		for (Map.Entry<String, Set<String>> entry : collected.calls().entrySet())
+			for (String expr : entry.getValue())
+				printer.printRecord(project.getName(), entry.getKey(), expr);
 
-			ParsedItem entry = pythonNode.entry;
-			ASTEntryWithChildren ast = entry.getAstThis();
-			SimpleNode node = ast.node;
+		// What held when the calls were collected: the collection's own wait, if it waited, decides readiness.
+		AstManagerWait wait = collected.astManagerWait().map(earlierWait::then).orElse(earlierWait);
 
-			try {
-				node.accept(new VisitorBase() {
-
-					@Override
-					public void traverse(SimpleNode node) throws Exception {
-						node.traverse(this);
-					}
-
-					@Override
-					protected Object unhandled_node(SimpleNode node) throws Exception {
-						return null;
-					}
-
-					@Override
-					public Object visitCall(Call call) throws Exception {
-						String fqn = null;
-						PySelection selection = null;
-
-						try {
-							selection = getSelection(call.func, document);
-							fqn = getFullyQualifiedName(call, moduleName, file, selection, nature, progress.split(UNKNOWN));
-						} catch (AmbiguousDeclaringModuleException | NoDeclaringModuleException | NoTextSelectionException
-								| BadLocationException e) {
-							String selectedText = null;
-
-							try {
-								if (selection != null)
-									selectedText = selection.getSelectedText();
-							} catch (BadLocationException e1) {
-								LOG.info("Can't get selected text for selection: " + selection, e1);
-							}
-
-							LOG.info(String.format(
-									"Can't determine FQN of function call expression: %s in selection: %s, module: %s, file: %s, and project: %s.",
-									NodeUtils.getFullRepresentationString(call), selectedText, moduleName, file, project), e);
-						}
-
-						if (fqn != null)
-							fqnToExprs.merge(fqn, Sets.newHashSet(NodeUtils.getFullRepresentationString(call.func)), (s1, s2) -> {
-								s1.addAll(s2);
-								return s1;
-							});
-
-						return super.visitCall(call);
-					}
-				});
-			} catch (Exception e) {
-				LOG.error("Failed to collect function calls..", e);
-				throw new ExecutionException("Failed to collect function calls.", e);
-			}
-
-			progress.worked(1);
-		}
-
-		for (String fqn : fqnToExprs.keySet()) {
-			Set<String> exprs = fqnToExprs.get(fqn);
-
-			for (String expr : exprs)
-				printer.printRecord(project.getName(), fqn, expr);
-		}
+		summaryPrinter.printRecord(project.getName(), collected.resolved(), collected.unresolved(), collected.skippedOnError(),
+				wait.ready(), wait.elapsedMillis());
 	}
 
 	private static String[] buildFunctionAttributeColumnNames() {
@@ -760,6 +717,14 @@ public class EvaluateHybridizeFunctionRefactoringHandler extends EvaluateRefacto
 				| `statuses.csv` | refactoring status entry of a considered function. |
 				| `decorators.csv` | (function, decorator name). |
 				| `calls.csv` | resolved call expression (emitted only when `outputCalls` is set). |
+				| `calls_summary.csv` | project whose calls are collected: the number of its call expressions that were resolved, \
+				left unresolved, and skipped on an error while resolving them (emitted only when `outputCalls` is set). Expressions \
+				are counted one by one, while `calls.csv` has a row per distinct (callee, expression), so the resolved count can \
+				exceed the project's rows there. `ast manager ready` is whether PyDev had restored the project's modules when its \
+				calls were collected, which tells calls left unresolved for want of them from a project with none to resolve: it's \
+				what the collection's own wait found, even if the evaluator's earlier wait for the project timed out, or, when the \
+				project has no Python file to collect from, what the earlier wait found, and `false` if neither waited. \
+				`ast manager wait ms` is how long both waits lasted in all, in milliseconds, and `0` if neither waited. |
 				| `blocked_parameters.csv` | (parameter that blocked input-signature inference, absence reason): a parameter \
 				for which several reasons hold has a row for each. |
 				| `tensor_specs.csv` | `TensorSpec` of a modeled input signature, keyed by (function, source, param index). A signature \

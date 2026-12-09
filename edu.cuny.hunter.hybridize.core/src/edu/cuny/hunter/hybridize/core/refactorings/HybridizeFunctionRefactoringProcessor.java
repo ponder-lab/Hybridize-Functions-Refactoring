@@ -487,7 +487,8 @@ public class HybridizeFunctionRefactoringProcessor extends RefactoringProcessor 
 
 			// The program's exported interfaces (SavedModels and TensorFlow Lite conversions), computed at most once per project and shared
 			// across its functions, and only when some function has a supplied input signature that the adjudication could narrow (issue
-			// 808). Built on first use rather than up front, since whether a function qualifies is known only once it has been analyzed.
+			// 808) or is hybrid without one, and so may be a SavedModel signature (issue 1352). Built on first use rather than up front,
+			// since whether a function qualifies is known only once it has been analyzed.
 			AtomicReference<ExportAnalysis> exportAnalysis = new AtomicReference<>();
 
 			// analyze Python functions.
@@ -629,20 +630,14 @@ public class HybridizeFunctionRefactoringProcessor extends RefactoringProcessor 
 				// inference, can disagree, so the kinds are computed only there.
 				if (hasAdjudicableSignature(func)) {
 					func.computeArgumentKinds(callGraph, builder.getPointerAnalysis(), tensorTypedKeys);
-					ExportAnalysis exports;
-
-					// Locked rather than updated atomically, since a lost race would repeat the whole-program scan.
-					synchronized (exportAnalysis) {
-						exports = exportAnalysis.get();
-
-						if (exports == null) {
-							exports = new ExportAnalysis(callGraph, builder.getPointerAnalysis());
-							exportAnalysis.set(exports);
-						}
-					}
-
-					func.computeExported(exports);
+					func.computeExported(getExportAnalysis(exportAnalysis, callGraph, builder.getPointerAnalysis()));
 				}
+
+				// Whether a hybrid function is exported as a SavedModel serving signature, which TensorFlow builds only from a
+				// tf.function, so that no hybrid-to-eager rule removes its decorator (issue 1352). A supplied input signature already
+				// keeps the function hybrid, so only a hybrid function without one is checked.
+				if (TRUE.equals(func.isHybrid()) && !func.getHybridizationParameters().hasInputSignatureParam())
+					func.computeSavedModelSignature(getExportAnalysis(exportAnalysis, callGraph, builder.getPointerAnalysis()));
 
 				// Check whether the function calls an eager-only API (issue 363). Its failure is reachable in exactly the same
 				// precondition region as the barren check, so it shares the gate; overridable independently via
@@ -782,6 +777,29 @@ public class HybridizeFunctionRefactoringProcessor extends RefactoringProcessor 
 				return monitor.isCanceled();
 			}
 		};
+	}
+
+	/**
+	 * Returns the project's export analysis, scanning the program for it on first use.
+	 *
+	 * @param exportAnalysis The project's export analysis, empty until first use.
+	 * @param callGraph The call graph.
+	 * @param pointerAnalysis The pointer analysis.
+	 * @return The project's export analysis.
+	 */
+	private static ExportAnalysis getExportAnalysis(AtomicReference<ExportAnalysis> exportAnalysis, CallGraph callGraph,
+			PointerAnalysis<InstanceKey> pointerAnalysis) {
+		// Locked rather than updated atomically, since a lost race would repeat the whole-program scan.
+		synchronized (exportAnalysis) {
+			ExportAnalysis exports = exportAnalysis.get();
+
+			if (exports == null) {
+				exports = new ExportAnalysis(callGraph, pointerAnalysis);
+				exportAnalysis.set(exports);
+			}
+
+			return exports;
+		}
 	}
 
 	private Map<CGNode, OrdinalSet<PointerKey>> computeMod(IProject project, CallGraph callGraph,

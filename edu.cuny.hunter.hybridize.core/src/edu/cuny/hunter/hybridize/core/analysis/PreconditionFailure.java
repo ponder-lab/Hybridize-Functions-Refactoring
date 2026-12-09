@@ -528,7 +528,23 @@ public enum PreconditionFailure {
 	 *
 	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1350">Issue 1350</a>
 	 */
-	READS_LIST_APPENDED_IN_TENSOR_LOOP(50);
+	READS_LIST_APPENDED_IN_TENSOR_LOOP(50),
+
+	/**
+	 * The hybrid function is exported as a SavedModel serving signature: it, or the concrete function it gives through
+	 * {@code get_concrete_function}, is passed as the {@code signatures} of {@code tf.saved_model.save}, of
+	 * {@code tf.keras.models.save_model}, or of a {@code save} call on another object, directly or as an entry of a mapping or other
+	 * container written there. TensorFlow builds a signature only from a {@code tf.function}, so removing the decorator makes the save
+	 * raise a {@code ValueError}, or the {@code get_concrete_function} call an {@code AttributeError}, whatever its callers pass. The
+	 * function is kept hybrid, whichever hybrid-to-eager rule would have de-hybridized it. The value is followed as {@link ExportAnalysis}
+	 * follows it: the engine gives a {@code get_concrete_function} result no value, so a concrete function is traced back to its function
+	 * only where the save call's node computes it, as the argument itself or as an entry of a container literal written there. A function
+	 * stored on an object saved whole is part of the exported object rather than a signature, and is not refused for it.
+	 *
+	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352">Issue 1352</a>
+	 * @see <a href="https://github.com/wala/ML/issues/1433">wala/ML issue 1433</a>
+	 */
+	IS_SAVED_MODEL_SIGNATURE(51);
 
 	static {
 		// check that the codes are unique.

@@ -51,6 +51,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -58,6 +59,7 @@ import static org.junit.Assert.fail;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -83,7 +85,9 @@ import java.util.stream.Collectors;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IFolder;
 import org.eclipse.core.resources.IProject;
+import org.eclipse.core.resources.IWorkspace;
 import org.eclipse.core.resources.ResourceAttributes;
+import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.ILog;
 import org.eclipse.core.runtime.ILogListener;
@@ -114,6 +118,7 @@ import org.python.pydev.ast.interpreter_managers.InterpreterInfo;
 import org.python.pydev.ast.interpreter_managers.InterpreterManagersAPI;
 import org.python.pydev.ast.interpreter_managers.PythonInterpreterManager;
 import org.python.pydev.core.CorePlugin;
+import org.python.pydev.core.ICodeCompletionASTManager;
 import org.python.pydev.core.IGrammarVersionProvider;
 import org.python.pydev.core.IInterpreterInfo;
 import org.python.pydev.core.IInterpreterManager;
@@ -166,6 +171,7 @@ import edu.cuny.hunter.hybridize.core.analysis.Information;
 import edu.cuny.hunter.hybridize.core.analysis.InputSignature;
 import edu.cuny.hunter.hybridize.core.analysis.LayerBuildShape;
 import edu.cuny.hunter.hybridize.core.analysis.LostPyDevAnswerError;
+import edu.cuny.hunter.hybridize.core.analysis.NoDeclaringModuleException;
 import edu.cuny.hunter.hybridize.core.analysis.Parameter;
 import edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure;
 import edu.cuny.hunter.hybridize.core.analysis.PreconditionSuccess;
@@ -176,6 +182,8 @@ import edu.cuny.hunter.hybridize.core.analysis.Transformation;
 import edu.cuny.hunter.hybridize.core.analysis.Util;
 import edu.cuny.hunter.hybridize.core.refactorings.HybridizeFunctionRefactoringProcessor;
 import edu.cuny.hunter.hybridize.core.utils.RefactoringAvailabilityTester;
+import edu.cuny.hunter.hybridize.core.utils.Util.AstManagerWait;
+import edu.cuny.hunter.hybridize.core.utils.Util.CollectedCalls;
 
 @SuppressWarnings("restriction")
 public class HybridizeFunctionRefactoringTest extends RefactoringTest {
@@ -19535,6 +19543,66 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: a hybrid method passed to
+	 * {@code tf.saved_model.save} as {@code signatures} is exported as a serving signature, which TensorFlow builds only from a
+	 * {@code tf.function}, so it is not de-hybridized and fails with {@link PreconditionFailure#IS_SAVED_MODEL_SIGNATURE}.
+	 * {@code CustomModule.control_flow} reduces tensorflow/tfjs's {@code _create_saved_model_v2_with_control_flow_v2} with its input
+	 * signature removed, and is passed itself; {@code ConcreteModule.control_flow} is passed through the concrete function a
+	 * {@code TensorSpec} traces. Each is called only with Python integers, so it has no tensor parameter, and P2 would otherwise convert it
+	 * to eager. Measured on TensorFlow 2.9.3, eagerly the first save raises a {@code ValueError} and the second's
+	 * {@code get_concrete_function} an {@code AttributeError}.
+	 */
+	@Test
+	public void testSavedModelSignature() throws Exception {
+		helperAssertSavedModelSignature();
+	}
+
+	/**
+	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: {@link #testSavedModelSignature()} with each method
+	 * passed as the value of a {@code signatures} mapping, itself or through its concrete function.
+	 */
+	@Test
+	public void testSavedModelSignatureMapping() throws Exception {
+		helperAssertSavedModelSignature();
+	}
+
+	/**
+	 * Asserts that {@code CustomModule.control_flow} and {@code ConcreteModule.control_flow}, hybrid methods with no tensor parameter, are
+	 * found exported as SavedModel signatures and kept hybrid with {@link PreconditionFailure#IS_SAVED_MODEL_SIGNATURE}.
+	 */
+	private void helperAssertSavedModelSignature() throws Exception {
+		Set<Function> functions = this.getFunctions();
+
+		for (String identifier : List.of("CustomModule.control_flow", "ConcreteModule.control_flow")) {
+			Function function = findFunction(functions, identifier);
+			assertTrue("`" + identifier + "` is hybrid.", function.isHybrid());
+			assertEquals("`" + identifier + "` has no tensor parameter.", FALSE, function.getHasTensorParameter());
+			assertEquals("`" + identifier + "` is exported as a SavedModel signature.", TRUE, function.getSavedModelSignature());
+			assertNull("`" + identifier + "` must not pass a precondition.", function.getPassingPrecondition());
+			assertNotNull("`" + identifier + "` fails with IS_SAVED_MODEL_SIGNATURE.",
+					function.getStatus().getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.IS_SAVED_MODEL_SIGNATURE.getCode()));
+			assertFalse("`" + identifier + "` is not de-hybridized.", function.getTransformations().contains(CONVERT_TO_EAGER));
+		}
+	}
+
+	/**
+	 * The control for https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: the method of
+	 * {@link #testSavedModelSignature()}, passed to no {@code signatures} argument while the program saves another module, is not exported
+	 * as a signature, and P2 still de-hybridizes it.
+	 */
+	@Test
+	public void testSavedModelSignatureUnexported() throws Exception {
+		Function function = this.getFunction("CustomModule.control_flow");
+		assertTrue("`CustomModule.control_flow` is hybrid.", function.isHybrid());
+		assertEquals("`CustomModule.control_flow` is not exported as a SavedModel signature.", FALSE, function.getSavedModelSignature());
+		assertNull("`CustomModule.control_flow` does not fail with IS_SAVED_MODEL_SIGNATURE.",
+				function.getEntryMatchingFailure(PreconditionFailure.IS_SAVED_MODEL_SIGNATURE));
+		assertEquals("`CustomModule.control_flow` de-hybridizes (P2).", P2, function.getPassingPrecondition());
+		assertEquals("`CustomModule.control_flow` is de-hybridized.", Collections.singleton(CONVERT_TO_EAGER),
+				function.getTransformations());
+	}
+
+	/**
 	 * Asserts that the function named {@code identifier} may build a layer, has the given receiver, and is refused with
 	 * {@link PreconditionFailure#MAY_BUILD_LAYERS} for the given shape, or is not refused when {@code shape} is {@code null}.
 	 *
@@ -21685,5 +21753,382 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertEquals("`consume` receives the pair, member by member.",
 				"[[tf.TensorSpec(shape=(4,), dtype=tf.float32), tf.TensorSpec(shape=(3,), dtype=tf.int32)]]",
 				consume.getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
+	}
+
+	/**
+	 * Test for #1354. The resolved calls of a workspace project are found without the UI navigator, whose model is empty without the
+	 * workbench, so the evaluator's {@code calls.csv} has a row for each of the project's resolved call expressions when it runs
+	 * headlessly, as here. Module-level calls are included.
+	 */
+	@Test
+	public void testCalls() throws Exception {
+		Map<String, Set<String>> calls = this.getCalls(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A")))).calls();
+
+		assertEquals(Map.of("A.Model", Set.of("Model"), "A.add_one", Set.of("add_one"), "A.inference",
+				Set.of("model.inference", "self.inference"), "A.main", Set.of("main")), calls);
+	}
+
+	/**
+	 * Test for #1354. A call whose target can't be resolved, whether it names nothing defined, is an attribute of an object of unknown
+	 * type, or calls an expression with no name (a subscript), is left out of the calls and logged, and the collection goes on: the calls
+	 * nested in an unresolved call's arguments, and the calls after it, are still collected. Each outcome is counted (#1360).
+	 */
+	@Test
+	public void testCalls2() throws Exception {
+		ILog utilLog = getLog(edu.cuny.hunter.hybridize.core.utils.Util.class);
+		List<IStatus> captured = new ArrayList<>();
+		ILogListener listener = (status, plugin) -> captured.add(status);
+		utilLog.addLogListener(listener);
+		CollectedCalls collected;
+
+		try {
+			collected = this.getCalls(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A"))));
+		} finally {
+			utilLog.removeLogListener(listener);
+		}
+
+		assertEquals(Map.of("A.add_one", Set.of("add_one"), "A.unresolved", Set.of("unresolved")), collected.calls());
+		assertEquals("`add_one(...)` and `unresolved(...)` are resolved.", 2, collected.resolved());
+		assertEquals("`undefined_function()`, `[add_one][0](...)`, and `text.count(...)` are unresolved.", 3, collected.unresolved());
+		assertEquals("No resolution fails on an error.", 0, collected.skippedOnError());
+
+		Set<String> unresolved = captured.stream().filter(s -> s.getSeverity() == IStatus.INFO).map(IStatus::getMessage)
+				.filter(m -> m.startsWith("Can't determine FQN of function call expression: ")).collect(toSet());
+
+		// One each for `undefined_function()`, `[add_one][0](...)`, and `text.count(...)`.
+		assertEquals("Each unresolved call must be logged: " + unresolved, 3, unresolved.size());
+		assertTrue("The call to the undefined name must be logged: " + unresolved,
+				unresolved.stream().anyMatch(m -> m.contains("undefined_function")));
+	}
+
+	/**
+	 * Test for #1354. A file that doesn't parse contributes no calls and doesn't fail the collection of the others. The unparsable file's
+	 * contents come from {@code B.txt} rather than a {@code .py} fixture so that the repository's Python formatter, which can't parse it
+	 * either, never reads it.
+	 */
+	@Test
+	public void testCalls3() throws Exception {
+		Path a = getAbsolutePath(this.getInputTestFileName("A"));
+		Map<String, Set<String>> calls = this.getCalls(Map.of("A.py", a, "B.py", a.resolveSibling("B.txt"))).calls();
+
+		assertEquals(Map.of("A.add_one", Set.of("add_one")), calls);
+	}
+
+	/**
+	 * Test for #1354. The function definitions of a workspace project are found by the same parser the calls are collected with, without
+	 * the UI navigator, and a file that doesn't parse contributes none.
+	 */
+	@Test
+	public void testCalls4() throws Exception {
+		Path a = getAbsolutePath(this.getInputTestFileName("A"));
+		Set<String> names = this.inProject(Map.of("A.py", a, "B.py", a.resolveSibling("B.txt")),
+				project -> edu.cuny.hunter.hybridize.core.utils.Util.getFunctionDefinitions(project).stream()
+						.map(d -> NodeUtils.getRepresentationString(d.getFunctionDef())).collect(toSet()));
+
+		assertEquals(Set.of("add_one"), names);
+	}
+
+	/**
+	 * Test for #1360. A call whose resolution fails inside PyDev, with a {@link RuntimeException} or a {@link StackOverflowError}, is left
+	 * out of the calls and logged as a warning, and the collection goes on: the calls nested in its arguments, and the calls after it, are
+	 * still collected.
+	 */
+	@Test
+	public void testCalls5() throws Exception {
+		RuntimeException runtimeException = new RuntimeException("Error when getting assign completions for: A");
+		StackOverflowError stackOverflowError = new StackOverflowError();
+
+		edu.cuny.hunter.hybridize.core.utils.Util.CallResolver resolver = (call, moduleName, file, selection, nature, monitor) -> {
+			String name = NodeUtils.getFullRepresentationString(call.func);
+
+			if (name.equals("add_one"))
+				throw runtimeException;
+
+			if (name.equals("add_two"))
+				throw stackOverflowError;
+
+			return Util.getFullyQualifiedName(call, moduleName, file, selection, nature, monitor);
+		};
+
+		ILog utilLog = getLog(edu.cuny.hunter.hybridize.core.utils.Util.class);
+		List<IStatus> captured = new ArrayList<>();
+		ILogListener listener = (status, plugin) -> captured.add(status);
+		utilLog.addLogListener(listener);
+		Map<String, Set<String>> calls;
+
+		try {
+			calls = this.inProject(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A"))),
+					project -> edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, resolver, new NullProgressMonitor()).calls());
+		} finally {
+			utilLog.removeLogListener(listener);
+		}
+
+		assertEquals(Map.of("A.add_three", Set.of("add_three"), "A.add_four", Set.of("add_four")), calls);
+
+		List<IStatus> skipped = captured.stream().filter(s -> s.getSeverity() == IStatus.WARNING)
+				.filter(s -> s.getMessage().startsWith("Left out function call expression: ")).toList();
+
+		assertTrue("The call whose resolution threw a RuntimeException must be logged with it: " + skipped,
+				skipped.stream().anyMatch(s -> s.getMessage().contains("add_one") && s.getException() == runtimeException));
+		assertTrue("The call whose resolution overflowed the stack must be logged with the error: " + skipped,
+				skipped.stream().anyMatch(s -> s.getMessage().contains("add_two") && s.getException() == stackOverflowError));
+	}
+
+	/**
+	 * Test for #1360. A lookup that lost its answer to PyDev's completion server stops the collection of calls, rather than leaving only
+	 * its call unresolved, as it stops the analysis (#1121).
+	 */
+	@Test
+	public void testCalls6() throws Exception {
+		edu.cuny.hunter.hybridize.core.utils.Util.CallResolver resolver = (call, moduleName, file, selection, nature, monitor) -> {
+			throw new LostPyDevAnswerError("definition", selection.getSelectedText(), moduleName, file, nature.getProject());
+		};
+
+		assertThrows(LostPyDevAnswerError.class, () -> this.inProject(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A"))),
+				project -> edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, resolver, new NullProgressMonitor())));
+	}
+
+	/**
+	 * Test for #1360. When PyDev hasn't restored a project's modules, the wait for them ends at its bound, or when it's interrupted, and is
+	 * logged, rather than letting every call's resolution fail on the missing modules unnoticed. Each wait reports whether the modules are
+	 * ready and how long it lasted.
+	 */
+	@Test
+	public void testCalls7() throws Exception {
+		ILog utilLog = getLog(edu.cuny.hunter.hybridize.core.utils.Util.class);
+		List<IStatus> captured = new ArrayList<>();
+		ILogListener listener = (status, plugin) -> captured.add(status);
+
+		this.inProject(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A"))), project -> {
+			PythonNature nature = PythonNature.getPythonNature(project);
+			AstManagerWait atOnce = edu.cuny.hunter.hybridize.core.utils.Util.waitForAstManager(nature, 0);
+			assertTrue("The restored modules are found at once.", atOnce.ready());
+			assertTrue("A wait that finds the modules at once lasts no time to speak of: " + atOnce, atOnce.elapsedMillis() < 1_000);
+
+			ICodeCompletionASTManager astManager = nature.getAstManager();
+			nature.setAstManager(null);
+			utilLog.addLogListener(listener);
+
+			try {
+				long start = System.nanoTime();
+				AstManagerWait bounded = edu.cuny.hunter.hybridize.core.utils.Util.waitForAstManager(nature, 300);
+				long measured = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+				assertFalse("Missing modules end the wait at its bound.", bounded.ready());
+				assertTrue("The wait lasts until its bound.", measured >= 300);
+				assertTrue("The wait reports lasting until its bound: " + bounded, bounded.elapsedMillis() >= 300);
+				assertTrue("The wait reports no more than it lasted: " + bounded + ", measured: " + measured,
+						bounded.elapsedMillis() <= measured);
+
+				Thread.currentThread().interrupt();
+				AstManagerWait interrupted = edu.cuny.hunter.hybridize.core.utils.Util.waitForAstManager(nature, 60_000);
+				assertFalse("Missing modules end an interrupted wait.", interrupted.ready());
+				assertTrue("The interrupt is kept.", Thread.interrupted());
+				assertTrue("An interrupted wait reports ending early: " + interrupted, interrupted.elapsedMillis() < 10_000);
+			} finally {
+				utilLog.removeLogListener(listener);
+				nature.setAstManager(astManager);
+			}
+
+			return null;
+		});
+
+		long warnings = captured.stream().filter(s -> s.getSeverity() == IStatus.WARNING)
+				.filter(s -> s.getMessage().startsWith("PyDev hasn't restored the modules of project: ")).count();
+
+		assertEquals("Each ended wait must be logged: " + captured, 2, warnings);
+	}
+
+	/**
+	 * Test for #1360. Each call expression's outcome is counted: resolved, left unresolved, or skipped on an error. A call skipped on an
+	 * error is logged as a warning naming the error's class, since the error may be a bug of our own and the call is then a caller missing
+	 * downstream, while an unresolved call stays informational. Two expressions calling the same target count twice, though they're one
+	 * entry of the calls.
+	 */
+	@Test
+	public void testCalls8() throws Exception {
+		IllegalStateException runtimeException = new IllegalStateException("Error when getting assign completions for: A");
+		StackOverflowError stackOverflowError = new StackOverflowError();
+		NoDeclaringModuleException noDeclaringModuleException = new NoDeclaringModuleException("add_three");
+
+		edu.cuny.hunter.hybridize.core.utils.Util.CallResolver resolver = (call, moduleName, file, selection, nature, monitor) -> {
+			String name = NodeUtils.getFullRepresentationString(call.func);
+
+			if (name.equals("add_one"))
+				throw runtimeException;
+
+			if (name.equals("add_two"))
+				throw stackOverflowError;
+
+			if (name.equals("add_three"))
+				throw noDeclaringModuleException;
+
+			return Util.getFullyQualifiedName(call, moduleName, file, selection, nature, monitor);
+		};
+
+		ILog utilLog = getLog(edu.cuny.hunter.hybridize.core.utils.Util.class);
+		List<IStatus> captured = new ArrayList<>();
+		ILogListener listener = (status, plugin) -> captured.add(status);
+		utilLog.addLogListener(listener);
+		CollectedCalls collected;
+
+		try {
+			collected = this.inProject(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A"))),
+					project -> edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, resolver, new NullProgressMonitor()));
+		} finally {
+			utilLog.removeLogListener(listener);
+		}
+
+		assertEquals(Map.of("A.add_four", Set.of("add_four"), "A.add_five", Set.of("add_five")), collected.calls());
+		assertEquals("`add_four(3)` and both calls of `add_five` are resolved.", 3, collected.resolved());
+		assertEquals("`add_three(2)` is unresolved.", 1, collected.unresolved());
+		assertEquals("`add_one(1)` and `add_two(...)` are skipped on an error.", 2, collected.skippedOnError());
+		assertTrue("The modules are ready when the calls are collected.", collected.astManagerWait().orElseThrow().ready());
+
+		List<IStatus> skipped = captured.stream().filter(s -> s.getMessage().startsWith("Left out function call expression: ")).toList();
+
+		assertEquals("Each call skipped on an error must be logged once: " + skipped, 2, skipped.size());
+		assertTrue("A call skipped on an error must be a warning: " + skipped,
+				skipped.stream().allMatch(s -> s.getSeverity() == IStatus.WARNING));
+		assertTrue("The warning must name the RuntimeException's class: " + skipped,
+				skipped.stream()
+						.anyMatch(s -> s.getMessage().contains("add_one")
+								&& s.getMessage().endsWith("skipped after java.lang.IllegalStateException.")
+								&& s.getException() == runtimeException));
+		assertTrue("The warning must name the StackOverflowError's class: " + skipped,
+				skipped.stream()
+						.anyMatch(s -> s.getMessage().contains("add_two")
+								&& s.getMessage().endsWith("skipped after java.lang.StackOverflowError.")
+								&& s.getException() == stackOverflowError));
+
+		List<IStatus> unresolved = captured.stream()
+				.filter(s -> s.getMessage().startsWith("Can't determine FQN of function call expression: ")).toList();
+
+		assertEquals("Only the unresolved call is logged as unresolved: " + unresolved, 1, unresolved.size());
+		assertEquals("An unresolved call stays informational.", IStatus.INFO, unresolved.get(0).getSeverity());
+		assertSame("The unresolved call is logged with its exception.", noDeclaringModuleException, unresolved.get(0).getException());
+	}
+
+	/**
+	 * Test for #1360. The calls report whether PyDev had restored the modules of the project they're collected from, and how long the
+	 * collection waited for them, so a project whose calls went unresolved for want of its modules can be told from one with none to
+	 * resolve. Modules restored during the wait are reported ready, after the time it took. A project with no Python file isn't waited for,
+	 * and a later wait's readiness decides over an earlier one's.
+	 */
+	@Test
+	public void testCalls9() throws Exception {
+		edu.cuny.hunter.hybridize.core.utils.Util.CallResolver resolver = (call, moduleName, file, selection, nature, monitor) -> NodeUtils
+				.getFullRepresentationString(call.func);
+		Path a = getAbsolutePath(this.getInputTestFileName("A"));
+
+		CollectedCalls collected = this.inProject(Map.of("A.py", a), project -> {
+			PythonNature nature = PythonNature.getPythonNature(project);
+			ICodeCompletionASTManager astManager = nature.getAstManager();
+			nature.setAstManager(null);
+
+			Thread restorer = new Thread(() -> {
+				try {
+					Thread.sleep(500);
+				} catch (InterruptedException _) {
+					Thread.currentThread().interrupt();
+				} finally {
+					nature.setAstManager(astManager);
+				}
+			});
+
+			try {
+				restorer.start();
+				return edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, resolver, new NullProgressMonitor());
+			} finally {
+				restorer.join();
+				nature.setAstManager(astManager);
+			}
+		});
+
+		assertEquals(Map.of("add_one", Set.of("add_one")), collected.calls());
+		AstManagerWait wait = collected.astManagerWait().orElseThrow();
+		assertTrue("Modules restored during the wait are ready: " + wait, wait.ready());
+		assertTrue("The wait lasts until the modules are restored: " + wait, wait.elapsedMillis() >= 400);
+
+		CollectedCalls none = this.inProject(Map.of("B.txt", a),
+				project -> edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, resolver, new NullProgressMonitor()));
+
+		assertEquals(Map.of(), none.calls());
+		assertEquals("A project with no Python file isn't waited for.", Optional.empty(), none.astManagerWait());
+
+		assertEquals("The later wait decides readiness, and both waits count.", new AstManagerWait(true, 60_005),
+				new AstManagerWait(false, 60_000).then(new AstManagerWait(true, 5)));
+		assertEquals("The later wait decides readiness either way.", new AstManagerWait(false, 15),
+				new AstManagerWait(true, 10).then(new AstManagerWait(false, 5)));
+		assertEquals("A project not waited for reads not ready, after no time.", new AstManagerWait(false, 0), AstManagerWait.NOT_WAITED);
+	}
+
+	/**
+	 * Collects the resolved calls of a new workspace project holding the given files, as the evaluator does headlessly.
+	 *
+	 * @param files The project's files, each name in the project mapped to the file whose contents it gets.
+	 * @return The project's resolved call expressions, keyed by their targets' fully qualified names, with the count of each outcome.
+	 * @throws Exception If the project can't be set up or its calls can't be collected.
+	 */
+	private CollectedCalls getCalls(Map<String, Path> files) throws Exception {
+		return this.inProject(files, project -> edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, new NullProgressMonitor()));
+	}
+
+	/**
+	 * A computation over a workspace project.
+	 *
+	 * @param <T> The type of the computation's result.
+	 */
+	@FunctionalInterface
+	private interface ProjectFunction<T> {
+
+		/**
+		 * Computes a result from the given project.
+		 *
+		 * @param project The project to compute from.
+		 * @return The result.
+		 * @throws Exception If the result can't be computed.
+		 */
+		T apply(IProject project) throws Exception;
+	}
+
+	/**
+	 * Applies the given function to a new workspace project holding the given files, as the evaluator sees them headlessly, then deletes
+	 * the project.
+	 *
+	 * @param <T> The type of the function's result.
+	 * @param files The project's files, each name in the project mapped to the file whose contents it gets.
+	 * @param function The function to apply to the project.
+	 * @return The function's result.
+	 * @throws Exception If the project can't be set up or the function fails.
+	 */
+	private <T> T inProject(Map<String, Path> files, ProjectFunction<T> function) throws Exception {
+		IWorkspace workspace = ResourcesPlugin.getWorkspace();
+		IProject project = workspace.getRoot().getProject(this.getName());
+		project.create(new NullProgressMonitor());
+		project.open(new NullProgressMonitor());
+
+		try {
+			for (Entry<String, Path> file : files.entrySet())
+				try (InputStream contents = Files.newInputStream(file.getValue())) {
+					project.getFile(file.getKey()).create(contents, true, new NullProgressMonitor());
+				}
+
+			PythonNature.addNature(project, new NullProgressMonitor(), IPythonNature.PYTHON_VERSION_INTERPRETER, "/${PROJECT_DIR_NAME}",
+					null, IPythonNature.DEFAULT_INTERPRETER, null);
+			PythonNature projectNature = PythonNature.getPythonNature(project);
+			assertNotNull(projectNature);
+
+			// The nature's modules are restored by a job.
+			long deadline = System.currentTimeMillis() + 60_000;
+
+			while (projectNature.getAstManager() == null && System.currentTimeMillis() < deadline)
+				Thread.sleep(100);
+
+			assertNotNull("The project's modules must be restored.", projectNature.getAstManager());
+
+			return function.apply(project);
+		} finally {
+			project.delete(true, true, new NullProgressMonitor());
+		}
 	}
 }

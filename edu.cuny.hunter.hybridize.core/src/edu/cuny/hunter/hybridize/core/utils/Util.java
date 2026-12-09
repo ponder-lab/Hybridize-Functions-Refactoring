@@ -1,5 +1,6 @@
 package edu.cuny.hunter.hybridize.core.utils;
 
+import static edu.cuny.hunter.hybridize.core.analysis.Util.getSelection;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.stream.Collectors.toList;
 import static org.eclipse.core.runtime.Platform.getLog;
@@ -13,7 +14,13 @@ import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.core.commands.ExecutionException;
 import org.eclipse.core.resources.IContainer;
@@ -24,12 +31,16 @@ import org.eclipse.core.resources.IResource;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.ILog;
 import org.eclipse.core.runtime.IPath;
+import org.eclipse.core.runtime.IProgressMonitor;
+import org.eclipse.core.runtime.SubMonitor;
+import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.Document;
 import org.eclipse.jface.text.IDocument;
 import org.eclipse.ltk.core.refactoring.Refactoring;
 import org.eclipse.ltk.core.refactoring.participants.ProcessorBasedRefactoring;
 import org.python.pydev.core.IPythonNature;
-import org.python.pydev.navigator.PythonModelProvider;
+import org.python.pydev.core.MisconfigurationException;
+import org.python.pydev.core.docutils.PySelection;
 import org.python.pydev.navigator.elements.IWrappedResource;
 import org.python.pydev.navigator.elements.PythonFile;
 import org.python.pydev.navigator.elements.PythonNode;
@@ -38,20 +49,24 @@ import org.python.pydev.outline.ParsedItem;
 import org.python.pydev.parser.PyParser;
 import org.python.pydev.parser.PyParser.ParserInfo;
 import org.python.pydev.parser.jython.SimpleNode;
+import org.python.pydev.parser.jython.ast.Call;
 import org.python.pydev.parser.jython.ast.FunctionDef;
+import org.python.pydev.parser.jython.ast.VisitorBase;
+import org.python.pydev.parser.visitors.NodeUtils;
 import org.python.pydev.parser.visitors.scope.ASTEntryWithChildren;
 import org.python.pydev.plugin.nature.PythonNature;
 import org.python.pydev.shared_core.parsing.BaseParser.ParseOutput;
 
+import edu.cuny.hunter.hybridize.core.analysis.AmbiguousDeclaringModuleException;
 import edu.cuny.hunter.hybridize.core.analysis.FunctionDefinition;
 import edu.cuny.hunter.hybridize.core.analysis.FunctionExtractor;
+import edu.cuny.hunter.hybridize.core.analysis.NoDeclaringModuleException;
+import edu.cuny.hunter.hybridize.core.analysis.NoTextSelectionException;
 import edu.cuny.hunter.hybridize.core.refactorings.HybridizeFunctionRefactoringProcessor;
 
 public class Util {
 
 	private static final ILog LOG = getLog(Util.class);
-
-	private static final PythonModelProvider provider = new PythonModelProvider();
 
 	public static Refactoring createRefactoring(Set<FunctionDefinition> functionDefinitions) {
 		return new ProcessorBasedRefactoring(new HybridizeFunctionRefactoringProcessor(functionDefinitions));
@@ -163,6 +178,282 @@ public class Util {
 	}
 
 	/**
+	 * How long {@link #getCalls(IResource, IProgressMonitor)} waits for PyDev to restore the modules of each project it collects calls
+	 * from, in milliseconds. The evaluator waits as long for each project it evaluates before looking anything up.
+	 */
+	public static final long AST_MANAGER_TIMEOUT = 60_000;
+
+	/**
+	 * How often {@link #waitForAstManager(PythonNature, long)} checks whether PyDev has restored a project's modules, in milliseconds.
+	 */
+	private static final long AST_MANAGER_POLL_INTERVAL = 100;
+
+	/**
+	 * Resolves the target of a call expression to its fully qualified name. This is a seam for tests, which supply a resolver that fails as
+	 * PyDev's may; {@link #getCalls(IResource, IProgressMonitor)}, which resolves with PyDev, is the production entry point.
+	 */
+	@FunctionalInterface
+	public interface CallResolver {
+
+		/**
+		 * Returns the fully qualified name of the given call's target.
+		 *
+		 * @param call The call expression whose target to resolve.
+		 * @param moduleName The name of the module containing the call.
+		 * @param file The file containing the module.
+		 * @param selection The selection of the expression called.
+		 * @param nature The nature of the file's project.
+		 * @param monitor The progress monitor to use.
+		 * @return The fully qualified name of the call's target.
+		 * @throws BadLocationException On a parsing error.
+		 * @throws AmbiguousDeclaringModuleException If the target's declaring module is ambiguous.
+		 * @throws NoDeclaringModuleException If the target's declaring module can't be found.
+		 */
+		String resolve(Call call, String moduleName, File file, PySelection selection, IPythonNature nature, IProgressMonitor monitor)
+				throws BadLocationException, AmbiguousDeclaringModuleException, NoDeclaringModuleException;
+	}
+
+	/**
+	 * The call expressions collected under a resource, with the count of each outcome of resolving their targets.
+	 *
+	 * @param calls The resolved call expressions, keyed by their targets' fully qualified names, in order. Each name maps to the source
+	 *        text of the expressions called, without their arguments.
+	 * @param resolved The number of call expressions whose targets were resolved, each of which is in {@code calls}.
+	 * @param unresolved The number of call expressions whose targets couldn't be resolved, e.g., since their declaring modules are
+	 *        ambiguous or can't be found.
+	 * @param skippedOnError The number of call expressions left out since their resolution threw a {@link RuntimeException} or a
+	 *        {@link StackOverflowError}.
+	 * @param astManagerWait The outcome of waiting, before collecting, for PyDev to restore the modules of the projects holding the files
+	 *        collected from: they're ready iff every project's are, and the time waited is the sum. It's empty if there's no Python file to
+	 *        collect from, so nothing was waited for.
+	 */
+	public record CollectedCalls(Map<String, Set<String>> calls, int resolved, int unresolved, int skippedOnError,
+			Optional<AstManagerWait> astManagerWait) {
+	}
+
+	/**
+	 * The outcome of waiting for PyDev to restore a project's modules.
+	 *
+	 * @param ready True iff the modules were restored when the wait ended.
+	 * @param elapsedMillis How long the wait lasted, in milliseconds.
+	 */
+	public record AstManagerWait(boolean ready, long elapsedMillis) {
+
+		/** The outcome for a project that wasn't waited for. */
+		public static final AstManagerWait NOT_WAITED = new AstManagerWait(false, 0);
+
+		/**
+		 * Returns the outcome of this wait followed by the given later one: the modules are ready as the later wait found them, and the
+		 * time waited is both waits'.
+		 *
+		 * @param later The wait that came after this one.
+		 * @return The outcome of both waits.
+		 */
+		public AstManagerWait then(AstManagerWait later) {
+			return new AstManagerWait(later.ready(), this.elapsedMillis() + later.elapsedMillis());
+		}
+	}
+
+	/**
+	 * The running count of each outcome of resolving the targets of call expressions.
+	 */
+	private static final class CallCounts {
+
+		/** The number of call expressions whose targets were resolved. */
+		int resolved;
+
+		/** The number of call expressions whose targets couldn't be resolved. */
+		int unresolved;
+
+		/** The number of call expressions left out since their resolution threw an error. */
+		int skippedOnError;
+	}
+
+	/**
+	 * Returns the call expressions under the given resource whose targets PyDev resolves, keyed by each target's fully qualified name, as
+	 * {@link edu.cuny.hunter.hybridize.core.analysis.Util#getFullyQualifiedName(SimpleNode, String, File, PySelection, IPythonNature, IProgressMonitor)}
+	 * spells it. Each name maps to the source text of the expressions called, without their arguments. The resource's Python files are
+	 * found as {@link #getFunctionDefinitions(IResource)} finds them, without the UI navigator, so this works headlessly (e.g., the
+	 * evaluator) as well as in the IDE. Every call expression of each file is visited, including those at module level. A call whose target
+	 * can't be resolved, including one whose resolution fails inside PyDev, is left out, logged, and counted.
+	 *
+	 * @param resource The resource (project, folder, or file) to search.
+	 * @param monitor The progress monitor to use.
+	 * @return The resolved call expressions, keyed by their targets' fully qualified names, in order, with the count of each outcome.
+	 * @throws ExecutionException If a file can't be parsed or its calls can't be visited.
+	 * @throws CoreException If a file or folder can't be read.
+	 * @throws IOException If a file's contents can't be read.
+	 */
+	public static CollectedCalls getCalls(IResource resource, IProgressMonitor monitor)
+			throws ExecutionException, CoreException, IOException {
+		return getCalls(resource, edu.cuny.hunter.hybridize.core.analysis.Util::getFullyQualifiedName, monitor);
+	}
+
+	/**
+	 * Returns the call expressions under the given resource whose targets the given resolver resolves, as
+	 * {@link #getCalls(IResource, IProgressMonitor)} does with PyDev's resolution. Before collecting, it waits, up to a bound, for PyDev to
+	 * restore the modules of each project holding the files, since PyDev restores them in a job of its own and its resolution fails without
+	 * them.
+	 *
+	 * @param resource The resource (project, folder, or file) to search.
+	 * @param resolver The resolver of each call's target.
+	 * @param monitor The progress monitor to use.
+	 * @return The resolved call expressions, keyed by their targets' fully qualified names, in order, with the count of each outcome.
+	 * @throws ExecutionException If a file can't be parsed or its calls can't be visited.
+	 * @throws CoreException If a file or folder can't be read.
+	 * @throws IOException If a file's contents can't be read.
+	 */
+	public static CollectedCalls getCalls(IResource resource, CallResolver resolver, IProgressMonitor monitor)
+			throws ExecutionException, CoreException, IOException {
+		Set<IFile> pythonFiles = getPythonSourceFiles(resource);
+		SubMonitor progress = SubMonitor.convert(monitor, "Collecting calls.", pythonFiles.size());
+		Map<String, Set<String>> ret = new TreeMap<>();
+		CallCounts counts = new CallCounts();
+
+		// A cheap guard: the evaluator already waits for each project it evaluates before looking anything up.
+		List<PythonNature> natures = pythonFiles.stream().map(Util::getPythonNature).filter(Objects::nonNull).distinct().toList();
+		boolean ready = true;
+		long elapsedMillis = 0;
+
+		for (PythonNature nature : natures) {
+			AstManagerWait wait = waitForAstManager(nature, AST_MANAGER_TIMEOUT);
+			ready &= wait.ready();
+			elapsedMillis += wait.elapsedMillis();
+		}
+
+		Optional<AstManagerWait> astManagerWait = natures.isEmpty() ? Optional.empty()
+				: Optional.of(new AstManagerWait(ready, elapsedMillis));
+
+		for (IFile pythonFile : pythonFiles)
+			collectCalls(pythonFile, resolver, ret, counts, progress.split(1));
+
+		return new CollectedCalls(ret, counts.resolved, counts.unresolved, counts.skippedOnError, astManagerWait);
+	}
+
+	/**
+	 * Waits, up to the given time, for PyDev to restore the modules of the given nature's project. PyDev restores them in a job of its own
+	 * once the nature is created or its paths change, and its definition lookups fail until it's done. If the modules still aren't restored
+	 * when the wait ends, whether by timing out or by an interrupt, it's logged.
+	 *
+	 * @param nature The nature whose modules to wait for.
+	 * @param timeout How long to wait, in milliseconds.
+	 * @return Whether the nature's modules are restored, and how long the wait lasted.
+	 */
+	public static AstManagerWait waitForAstManager(PythonNature nature, long timeout) {
+		long start = System.nanoTime();
+		long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeout);
+
+		try {
+			while (nature.getAstManager() == null && System.nanoTime() - start < timeoutNanos)
+				Thread.sleep(AST_MANAGER_POLL_INTERVAL);
+		} catch (InterruptedException _) {
+			Thread.currentThread().interrupt();
+		}
+
+		boolean ready = nature.getAstManager() != null;
+		AstManagerWait ret = new AstManagerWait(ready, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+
+		if (!ready)
+			LOG.warn(String.format("PyDev hasn't restored the modules of project: %s after waiting up to %d ms; its calls may not resolve.",
+					nature.getProject(), timeout));
+
+		return ret;
+	}
+
+	/**
+	 * Adds the call expressions of the given Python file whose targets the given resolver resolves to the given map, keyed by each target's
+	 * fully qualified name, and counts each call's outcome in the given counts. An unresolved call is left out and logged. A call whose
+	 * resolution throws a {@link RuntimeException} or a {@link StackOverflowError}, as PyDev's definition search may, is left out and
+	 * logged as a warning naming the error, since the error may as well be a bug of our own, and the call is a caller missing downstream.
+	 *
+	 * @param pythonFile The Python file to search.
+	 * @param resolver The resolver of each call's target.
+	 * @param calls The map from a target's fully qualified name to the expressions that call it, to add to.
+	 * @param counts The count of each outcome, to add to.
+	 * @param monitor The progress monitor to use.
+	 * @throws ExecutionException If the file can't be parsed or its calls can't be visited.
+	 * @throws CoreException If the file can't be read.
+	 * @throws IOException If the file's contents can't be read.
+	 */
+	private static void collectCalls(IFile pythonFile, CallResolver resolver, Map<String, Set<String>> calls, CallCounts counts,
+			IProgressMonitor monitor) throws ExecutionException, CoreException, IOException {
+		IDocument document = getDocument(pythonFile);
+		File file = getFile(pythonFile);
+		String moduleName = getModuleName(pythonFile);
+		PythonNature nature = getPythonNature(pythonFile);
+		SubMonitor progress = SubMonitor.convert(monitor);
+
+		try {
+			SimpleNode moduleRoot = parse(document, nature, moduleName, file);
+
+			if (moduleRoot == null)
+				return;
+
+			moduleRoot.accept(new VisitorBase() {
+
+				@Override
+				public void traverse(SimpleNode node) throws Exception {
+					node.traverse(this);
+				}
+
+				@Override
+				protected Object unhandled_node(SimpleNode node) throws Exception {
+					return null;
+				}
+
+				@Override
+				public Object visitCall(Call call) throws Exception {
+					try {
+						PySelection selection = getSelection(call.func, document);
+						String fqn = resolver.resolve(call, moduleName, file, selection, nature, progress.split(0));
+						calls.computeIfAbsent(fqn, k -> new TreeSet<>()).add(NodeUtils.getFullRepresentationString(call.func));
+						++counts.resolved;
+					} catch (AmbiguousDeclaringModuleException | NoDeclaringModuleException | NoTextSelectionException
+							| BadLocationException e) {
+						++counts.unresolved;
+						LOG.info(
+								String.format("Can't determine FQN of function call expression: %s, module: %s, file: %s, and project: %s.",
+										NodeUtils.getFullRepresentationString(call), moduleName, file, pythonFile.getProject()),
+								e);
+					} catch (RuntimeException | StackOverflowError e) {
+						// A failure inside PyDev's definition search, e.g., a missing AST manager or a completion recursion, leaves
+						// only this call out (issue 1360). Any other error, such as a LostPyDevAnswerError, propagates. Since a
+						// RuntimeException may as well be a bug of our own, and the call is then a caller missing downstream, it's a
+						// warning.
+						++counts.skippedOnError;
+						LOG.warn(String.format(
+								"Left out function call expression: %s, module: %s, file: %s, and project: %s; skipped after %s.",
+								NodeUtils.getFullRepresentationString(call), moduleName, file, pythonFile.getProject(),
+								e.getClass().getName()), e);
+					}
+
+					return super.visitCall(call);
+				}
+			});
+		} catch (Exception e) {
+			LOG.error("Failed to collect function calls from: " + pythonFile + ".", e);
+			throw new ExecutionException("Failed to collect function calls from: " + pythonFile + ".", e);
+		}
+	}
+
+	/**
+	 * Parses the given document directly, without the navigator.
+	 *
+	 * @param document The document to parse.
+	 * @param nature The nature of the document's project.
+	 * @param moduleName The name of the document's module.
+	 * @param file The file holding the document.
+	 * @return The module's AST root, or {@code null} if the parser produced none.
+	 * @throws MisconfigurationException If the nature's grammar version can't be determined.
+	 */
+	private static SimpleNode parse(IDocument document, PythonNature nature, String moduleName, File file)
+			throws MisconfigurationException {
+		ParserInfo parserInfo = new ParserInfo(document, nature, moduleName, file);
+		ParseOutput parseOutput = PyParser.reparseDocument(parserInfo);
+		return parseOutput.ast instanceof SimpleNode node ? node : null;
+	}
+
+	/**
 	 * Parses the given Python file directly (no navigator) and returns its {@link FunctionDefinition}s.
 	 *
 	 * @param pythonFile The Python file to parse.
@@ -182,14 +473,12 @@ public class Util {
 		SimpleNode moduleRoot;
 
 		try {
-			ParserInfo parserInfo = new ParserInfo(document, nature, moduleName, file);
-			ParseOutput parseOutput = PyParser.reparseDocument(parserInfo);
+			moduleRoot = parse(document, nature, moduleName, file);
 
-			if (!(parseOutput.ast instanceof SimpleNode node))
+			if (moduleRoot == null)
 				return ret;
 
-			moduleRoot = node;
-			node.accept(functionExtractor);
+			moduleRoot.accept(functionExtractor);
 		} catch (Exception e) {
 			LOG.error("Failed to extract functions from: " + pythonFile + ".", e);
 			throw new ExecutionException("Failed to extract functions from: " + pythonFile + ".", e);
@@ -222,20 +511,6 @@ public class Util {
 	public static File getFile(IFile file) {
 		URI uri = file.getRawLocationURI();
 		return new File(uri);
-	}
-
-	public static Set<PythonNode> getPythonNodes(Object obj) {
-		Set<PythonNode> ret = new HashSet<>();
-
-		if (obj instanceof PythonNode) {
-			PythonNode pythonNode = (PythonNode) obj;
-			ret.add(pythonNode);
-		} else {
-			Object[] children = provider.getChildren(obj);
-			for (Object child : children)
-				ret.addAll(getPythonNodes(child));
-		}
-		return ret;
 	}
 
 	public static Set<FunctionDefinition> process(PythonNode pythonNode) throws ExecutionException, CoreException, IOException {
