@@ -189,7 +189,7 @@ class LibraryTest(unittest.TestCase):
 class JoinSubjectTest(unittest.TestCase):
     """One subject, one function per outcome, against a synthetic evaluator output."""
 
-    SUBJECT = {"repo": "r", "sha": "s", "kind": "signature"}
+    SUBJECT = {"repo": "r", "sha": "s", "kind": "signature", "roots": ["."]}
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -420,7 +420,7 @@ class JoinSubjectTest(unittest.TestCase):
         self.assertEqual(functions[0]["also applies"], "")
 
     def test_relaxation_outcomes(self):
-        relax = {"repo": "r", "sha": "s", "kind": "relax_shapes"}
+        relax = {"repo": "r", "sha": "s", "kind": "relax_shapes", "roots": ["."]}
         records = [
             self.record("scored", "", 1),  # has dimension rows
             self.record("called", "", 4),  # a text caller, no dimension rows
@@ -523,6 +523,296 @@ class JoinSubjectTest(unittest.TestCase):
                 row["outcome"].startswith("excluded:unevaluable"), row["outcome"]
             )
             self.assertIn("share that name", row["outcome"])
+
+
+class ModuleNameTest(unittest.TestCase):
+    def test_a_file_at_the_root(self):
+        self.assertEqual(join.module_name("A.py", ["."]), "A")
+
+    def test_a_nested_module_is_dotted_by_package_path(self):
+        self.assertEqual(
+            join.module_name("tensorflow_tts/models/mb_melgan.py", ["."]),
+            "tensorflow_tts.models.mb_melgan",
+        )
+
+    def test_a_package_init_is_the_package(self):
+        self.assertEqual(join.module_name("pkg/sub/__init__.py", ["."]), "pkg.sub")
+
+    def test_the_deepest_of_nested_roots_names_it(self):
+        self.assertEqual(join.module_name("src/pkg/m.py", [".", "src"]), "pkg.m")
+        self.assertEqual(join.module_name("src/pkg/m.py", ["src", "."]), "pkg.m")
+
+    def test_a_file_under_no_root_has_no_module(self):
+        self.assertIsNone(join.module_name("examples/m.py", ["src"]))
+
+    def test_a_component_pydev_rejects_names_nothing(self):
+        self.assertIsNone(join.module_name("my-scripts/m.py", ["."]))
+
+
+class ResolvedCallsTest(unittest.TestCase):
+    """``calls.csv`` names a call target by its module and its bare name."""
+
+    def rows(self, *callees):
+        return [{"subject": "s", "callee": c, "expr": "e"} for c in callees]
+
+    def test_a_method_is_matched_by_its_module_and_bare_name(self):
+        rows = self.rows("A.inference", "A.inference", "B.inference", "A.other")
+        self.assertEqual(
+            join.resolved_calls(rows, "TFMBMelGANGenerator.inference", "A"), 2
+        )
+
+    def test_a_method_in_a_nested_module(self):
+        rows = self.rows(
+            "tensorflow_tts.models.mb_melgan.inference", "tensorflow_tts.inference"
+        )
+        self.assertEqual(
+            join.resolved_calls(
+                rows,
+                "TFMBMelGANGenerator.inference",
+                join.module_name("tensorflow_tts/models/mb_melgan.py", ["."]),
+            ),
+            1,
+        )
+
+    def test_a_method_with_no_module_matches_nothing(self):
+        self.assertEqual(
+            join.resolved_calls(self.rows("A.inference"), "C.inference"), 0
+        )
+
+    def test_a_plain_function_is_matched_as_before(self):
+        rows = self.rows("train", "a.b.train", "a.b.retrain", "other.train_step")
+        self.assertEqual(join.resolved_calls(rows, "train"), 2)
+        self.assertEqual(join.resolved_calls(rows, "train", "a.b"), 2)
+
+
+class ResolvedCallsJoinTest(unittest.TestCase):
+    """The join matches a method's calls and marks a bare name its module defines more than once."""
+
+    SOURCE = (
+        "class Generator:\n"  # 1
+        "    def inference(self, x):\n"  # 2
+        "        pass\n"  # 3
+        "\n"  # 4
+        "class A:\n"  # 5
+        "    def update(self, x):\n"  # 6
+        "        pass\n"  # 7
+        "\n"  # 8
+        "class B:\n"  # 9
+        "    def update(self, x):\n"  # 10
+        "        pass\n"  # 11
+        "\n"  # 12
+        "def plain(x):\n"  # 13
+        "    pass\n"  # 14
+    )
+    PATH = "tensorflow_tts/models/mb_melgan.py"
+    SUBJECT = {"repo": "r", "sha": "s", "kind": "signature", "roots": ["."]}
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.run = os.path.join(self.directory.name, "run")
+        self.checkout = os.path.join(self.directory.name, "checkout")
+        os.makedirs(self.run)
+        os.makedirs(os.path.join(self.checkout, os.path.dirname(self.PATH)))
+        with open(os.path.join(self.checkout, self.PATH), "w") as f:
+            f.write(self.SOURCE)
+        located = {"inference": 2, "update": 6, "plain": 13}
+        write(
+            self.run,
+            "functions.csv",
+            ["method reference"],
+            [
+                ["s", name, "mb_melgan", self.PATH, line, 1, ""]
+                for name, line in located.items()
+            ]
+            + [["s", "update", "mb_melgan", self.PATH, 10, 2, ""]],
+        )
+        module = "tensorflow_tts.models.mb_melgan"
+        write(
+            self.run,
+            "calls.csv",
+            ["subject", "callee", "expr"],
+            [
+                ["s", module + ".inference", "self.inference(x)"],
+                ["s", module + ".update", "self.update(x)"],
+                ["s", "other.inference", "o.inference(x)"],
+            ],
+        )
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def record(self, qualname, line, ordinal=1):
+        return {
+            "file": self.PATH,
+            "qualname": qualname,
+            "definition_ordinal": ordinal,
+            "def_line": line,
+            "stripped_first_line": line,
+            "stripped_def_line": line,
+            "signature_form": "keyword",
+            "removed_source": "[tf.TensorSpec([2])]",
+            "decorator_callee": "tf.function",
+            "other_arguments": [],
+            "relaxation": {},
+        }
+
+    def test_method_calls_are_counted_and_shared_names_marked(self):
+        functions, _, _ = join.join_subject(
+            self.SUBJECT,
+            [
+                self.record("Generator.inference", 2),
+                self.record("A.update", 6),
+                self.record("B.update", 10),
+                self.record("plain", 13),
+            ],
+            self.run,
+            self.checkout,
+        )
+        row = {r["function"]: r for r in functions}
+        # No text caller exists, so only the resolved call keeps the method from no-call-site.
+        self.assertEqual(row["Generator.inference"]["text callers"], 0)
+        self.assertEqual(row["Generator.inference"]["resolved calls"], 1)
+        self.assertFalse(row["Generator.inference"]["resolved calls shared"])
+        self.assertEqual(
+            row["Generator.inference"]["outcome"], "not-reproduced:unknown"
+        )
+        # Two classes define `update`: each counts the one call, which may be its namesake's.
+        for name in ("A.update", "B.update"):
+            self.assertEqual(row[name]["resolved calls"], 1)
+            self.assertTrue(row[name]["resolved calls shared"])
+        self.assertEqual(row["plain"]["resolved calls"], 0)
+        self.assertFalse(row["plain"]["resolved calls shared"])
+        self.assertEqual(row["plain"]["outcome"], "no-call-site:in-tree")
+
+    def test_a_subject_without_roots_reads_from_the_checkout_root(self):
+        subject = {k: v for k, v in self.SUBJECT.items() if k != "roots"}
+        functions, _, _ = join.join_subject(
+            subject, [self.record("Generator.inference", 2)], self.run, self.checkout
+        )
+        self.assertEqual(functions[0]["resolved calls"], 1)
+
+    def test_an_unparsable_file_leaves_the_shared_column_empty(self):
+        # The join's interpreter cannot read Python 2, yet the evaluator still reported the function.
+        with open(os.path.join(self.checkout, self.PATH), "a") as f:
+            f.write("print 'python 2'\n")
+        functions, _, _ = join.join_subject(
+            self.SUBJECT,
+            [self.record("Generator.inference", 2)],
+            self.run,
+            self.checkout,
+        )
+        self.assertEqual(functions[0]["resolved calls"], 1)
+        self.assertEqual(functions[0]["resolved calls shared"], "")
+
+
+class ModuleSuffixesTest(unittest.TestCase):
+    def test_each_suffix_on_a_package_boundary_is_counted_per_module(self):
+        suffixes = join.module_suffixes(["a.b.resize", "a.c.resize", "resize"])
+        self.assertEqual(suffixes["resize"], 3)
+        self.assertEqual(suffixes["b.resize"], 1)
+        self.assertEqual(suffixes["a.b.resize"], 1)
+        self.assertNotIn("esize", suffixes)
+
+
+class ShortModuleNameTest(unittest.TestCase):
+    """PyDev may spell a callee's module by a dot-suffix of it, which counts only when it is unique."""
+
+    FILES = {
+        "models/core/tf_models/abstract_model.py": "AbstractModel.train_step",
+        "tf_image/core/bboxes/resize.py": "Resizer.resize",
+        "tf_image/core/masks/resize.py": "Resizer.resize",
+    }
+    SUBJECT = {"repo": "r", "sha": "s", "kind": "signature", "roots": ["."]}
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.run = os.path.join(self.directory.name, "run")
+        self.checkout = os.path.join(self.directory.name, "checkout")
+        os.makedirs(self.run)
+        for path, qualname in self.FILES.items():
+            os.makedirs(os.path.join(self.checkout, os.path.dirname(path)))
+            klass, name = qualname.split(".")
+            with open(os.path.join(self.checkout, path), "w") as f:
+                f.write(f"class {klass}:\n    def {name}(self, x):\n        pass\n")
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def join(self, *callees):
+        """Each function's ``(resolved calls, ambiguous short names)``, keyed by its file."""
+        write(
+            self.run,
+            "calls.csv",
+            ["subject", "callee", "expr"],
+            [["s", c, "e"] for c in callees],
+        )
+        records = [
+            {
+                "file": path,
+                "qualname": qualname,
+                "definition_ordinal": 1,
+                "def_line": 2,
+                "stripped_first_line": 2,
+                "stripped_def_line": 2,
+                "signature_form": "keyword",
+                "removed_source": "[tf.TensorSpec([2])]",
+                "decorator_callee": "tf.function",
+                "other_arguments": [],
+                "relaxation": {},
+            }
+            for path, qualname in self.FILES.items()
+        ]
+        functions, _, _ = join.join_subject(
+            self.SUBJECT, records, self.run, self.checkout
+        )
+        return {
+            r["relative path"]: (r["resolved calls"], r["ambiguous short names"])
+            for r in functions
+        }
+
+    def test_a_unique_basename_counts_both_forms(self):
+        model = "models/core/tf_models/abstract_model.py"
+        self.assertEqual(
+            self.join("models.core.tf_models.abstract_model.train_step")[model], (1, 0)
+        )
+        self.assertEqual(
+            self.join(
+                "models.core.tf_models.abstract_model.train_step",
+                "abstract_model.train_step",
+            )[model],
+            (2, 0),
+        )
+
+    def test_a_file_with_no_function_still_shares_a_basename(self):
+        # Every analyzed file counts, not only those holding a decorated function.
+        os.makedirs(os.path.join(self.checkout, "legacy"))
+        with open(os.path.join(self.checkout, "legacy", "abstract_model.py"), "w"):
+            pass
+        counts = self.join("abstract_model.train_step")
+        self.assertEqual(counts["models/core/tf_models/abstract_model.py"], (0, 1))
+
+    def test_a_shared_basename_matches_neither_and_is_ambiguous(self):
+        counts = self.join("resize.resize")
+        self.assertEqual(counts["tf_image/core/bboxes/resize.py"], (0, 1))
+        self.assertEqual(counts["tf_image/core/masks/resize.py"], (0, 1))
+
+    def test_a_unique_intermediate_suffix_counts(self):
+        counts = self.join(
+            "bboxes.resize.resize", "tf_models.abstract_model.train_step"
+        )
+        self.assertEqual(counts["tf_image/core/bboxes/resize.py"], (1, 0))
+        self.assertEqual(counts["tf_image/core/masks/resize.py"], (0, 0))
+        self.assertEqual(counts["models/core/tf_models/abstract_model.py"], (1, 0))
+
+    def test_the_root_relative_form_counts_though_its_basename_is_shared(self):
+        counts = self.join("tf_image.core.bboxes.resize.resize")
+        self.assertEqual(counts["tf_image/core/bboxes/resize.py"], (1, 0))
+        self.assertEqual(counts["tf_image/core/masks/resize.py"], (0, 0))
+
+    def test_a_suffix_off_a_package_boundary_never_matches(self):
+        counts = self.join("odel.train_step", "_model.train_step", "esize.resize")
+        for path in self.FILES:
+            self.assertEqual(counts[path], (0, 0))
 
 
 class GroundTruthIdentityTest(unittest.TestCase):

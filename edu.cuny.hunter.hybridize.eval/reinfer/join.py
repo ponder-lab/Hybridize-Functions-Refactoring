@@ -24,6 +24,7 @@ Every function receives exactly one outcome:
 import ast
 import csv
 import os
+import posixpath
 import re
 
 import spec
@@ -63,6 +64,8 @@ COLUMNS = {
         "arity inferred",
         "dimension rows",
         "resolved calls",
+        "resolved calls shared",
+        "ambiguous short names",
         "text callers",
         "trim",
     ],
@@ -242,14 +245,140 @@ def text_callers(checkout, qualname, def_file, def_line):
     return count
 
 
-def resolved_calls(call_rows, qualname):
-    """Count ``calls.csv`` rows whose ``callee`` (PyDev's fully qualified name of the call target) ends
-    in this function's qualified name at a dot boundary. PyDev's module prefix is not compared, since
-    it need not spell the module the way the evaluator's ``module`` column does."""
+def module_name(relative_path, roots):
+    """The dotted module name PyDev gives the file at ``relative_path`` under the source ``roots``, both
+    relative to the checkout (``.`` for the checkout itself), or None if no root names it.
+
+    The name is the path relative to a root that contains it, without ``.py``, with ``/`` read as ``.``
+    and a trailing ``__init__`` dropped, as Python does. A root under which a component holds a
+    character PyDev rejects in a module name (``-``, a space, ``.`` or ``+``) names nothing. When roots
+    nest, more than one names the file, and PyDev takes the shortest name, the one the deepest root
+    gives.
+    """
+    path = posixpath.normpath(relative_path.replace(os.sep, "/"))
+    if not path.endswith(".py"):
+        return None
+    names = []
+    for root in roots:
+        root = posixpath.normpath(root.replace(os.sep, "/"))
+        if root == ".":
+            relative = path
+        elif path.startswith(root + "/"):
+            relative = path[len(root) + 1 :]
+        else:
+            continue
+        parts = relative[: -len(".py")].split("/")
+        if parts[-1] == "__init__":
+            parts.pop()
+        if not parts or any(not p or any(c in p for c in "- .+") for p in parts):
+            continue
+        names.append(".".join(parts))
+    return min(names, key=len) if names else None
+
+
+def analyzed_modules(checkout, roots):
+    """The module name (see :func:`module_name`) of each ``.py`` file of the analyzed ``checkout`` that
+    a root names, one entry per file."""
+    modules = []
+    for root, dirs, files in os.walk(checkout):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for file in files:
+            if not file.endswith(".py"):
+                continue
+            name = module_name(
+                os.path.relpath(os.path.join(root, file), checkout), roots
+            )
+            if name is not None:
+                modules.append(name)
+    return modules
+
+
+def module_suffixes(modules):
+    """For each dotted suffix on package boundaries, how many of ``modules`` end in it. A module is its
+    own suffix, so ``a.b.c`` contributes ``c``, ``b.c`` and ``a.b.c``."""
+    counts = {}
+    for module in modules:
+        parts = module.split(".")
+        for i in range(len(parts)):
+            suffix = ".".join(parts[i:])
+            counts[suffix] = counts.get(suffix, 0) + 1
+    return counts
+
+
+def _short_form(callee, qualname, module, suffixes):
+    """How a method's (or a nested function's) ``callee`` names it by a SHORT form of its module: a
+    dot-suffix of ``module`` on package boundaries, short of the whole name, followed by its bare name.
+    ``"unique"`` when exactly one analyzed module ends in that suffix, ``"ambiguous"`` when more do,
+    and None when the callee is not such a short form.
+    """
+    if not module or "." not in qualname:
+        return None
+    tail = "." + qualname.rsplit(".", 1)[-1]
+    if not callee.endswith(tail):
+        return None
+    prefix = callee[: -len(tail)]
+    if not prefix or not module.endswith("." + prefix):
+        return None
+    return "unique" if suffixes.get(prefix, 0) == 1 else "ambiguous"
+
+
+def resolved_calls(call_rows, qualname, module=None, suffixes=None):
+    """Count ``calls.csv`` rows whose ``callee`` names this function.
+
+    ``callee`` is PyDev's fully qualified name of the call target: its module and its BARE name, so a
+    method ``C.m`` in module ``a.b`` is called as ``a.b.m``. A row counts when the callee ends in the
+    function's qualified name at a dot boundary, where PyDev's module prefix is not compared, since it
+    need not spell the module the way the evaluator's ``module`` column does. That never matches a
+    qualified name with more than one component, so for those a row also counts when the callee is
+    ``module`` (see :func:`module_name`) followed by the bare name. Where the module defines that bare
+    name more than once, this also counts a namesake's calls (see :func:`defines_more_than_once`).
+
+    PyDev may also spell the module SHORT, by a dot-suffix of it on package boundaries, as when a caller
+    imports it through its own directory: ``abstract_model.m`` for ``models.abstract_model``. Given
+    ``suffixes`` (see :func:`module_suffixes`), such a row counts as well, but only when exactly one
+    analyzed module ends in that suffix. Were a shared suffix counted, each same-named module would
+    take the others' calls; those rows are counted by :func:`ambiguous_short_names` instead.
+    """
+    names = set()
+    if module and "." in qualname:
+        names.add(module + "." + qualname.rsplit(".", 1)[-1])
     return sum(
         1
         for row in call_rows
-        if row["callee"] == qualname or row["callee"].endswith("." + qualname)
+        if row["callee"] == qualname
+        or row["callee"].endswith("." + qualname)
+        or row["callee"] in names
+        or (
+            suffixes is not None
+            and _short_form(row["callee"], qualname, module, suffixes) == "unique"
+        )
+    )
+
+
+def ambiguous_short_names(call_rows, qualname, module, suffixes):
+    """Count ``calls.csv`` rows that name a method (or a nested function) by a short form of its module
+    that more than one analyzed module shares, so that :func:`resolved_calls` cannot count them.
+    """
+    return sum(
+        1
+        for row in call_rows
+        if _short_form(row["callee"], qualname, module, suffixes) == "ambiguous"
+    )
+
+
+def defines_more_than_once(tree, qualname):
+    """Whether the module ``tree`` holds more than one ``def`` of the function's bare name, at any
+    nesting. Then :func:`resolved_calls` cannot tell its calls from those of its namesakes.
+    """
+    name = qualname.rsplit(".", 1)[-1]
+    return (
+        sum(
+            1
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == name
+        )
+        > 1
     )
 
 
@@ -399,6 +528,10 @@ def join_subject(
     failures = _by_key(read_rows(run_dir, "failed_preconditions.csv"))
     names = precondition_names()
     trim = trim or {}
+    trees = {}  # each stripped file's module, parsed once
+    roots = subject.get("roots", ["."])
+    # Every analyzed module's dotted suffixes, to tell a unique short spelling of one from a shared one.
+    suffixes = module_suffixes(analyzed_modules(checkout, roots))
     function_rows, parameter_rows, axis_rows = [], [], []
 
     by_location = {
@@ -464,7 +597,21 @@ def join_subject(
         text = text_callers(
             checkout, record["qualname"], record["file"], record["def_line"]
         )
-        resolved = resolved_calls(calls, record["qualname"])
+        if record["file"] not in trees:
+            # A file this interpreter cannot parse (Python 2 syntax, a bad encoding cookie) leaves the
+            # column unknown rather than stopping the join.
+            try:
+                with open(os.path.join(checkout, record["file"]), "rb") as f:
+                    trees[record["file"]] = ast.parse(f.read())
+            except (SyntaxError, ValueError):
+                trees[record["file"]] = None
+        module = module_name(record["file"], roots)
+        resolved = resolved_calls(calls, record["qualname"], module, suffixes)
+        ambiguous = ambiguous_short_names(calls, record["qualname"], module, suffixes)
+        tree = trees[record["file"]]
+        shared = (
+            "" if tree is None else defines_more_than_once(tree, record["qualname"])
+        )
         absence = sorted({r["absence reason"] for r in absences.get(key, [])})
 
         also = ""
@@ -543,6 +690,8 @@ def join_subject(
                 "arity inferred": "" if inferred is None else len(inferred),
                 "dimension rows": len(dimension_rows),
                 "resolved calls": resolved,
+                "resolved calls shared": shared,
+                "ambiguous short names": ambiguous,
                 "text callers": text,
                 "trim": trim.get("note", ""),
             }
