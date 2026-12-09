@@ -16,6 +16,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -222,8 +223,35 @@ public class Util {
 	 *        ambiguous or can't be found.
 	 * @param skippedOnError The number of call expressions left out since their resolution threw a {@link RuntimeException} or a
 	 *        {@link StackOverflowError}.
+	 * @param astManagerWait The outcome of waiting, before collecting, for PyDev to restore the modules of the projects holding the files
+	 *        collected from: they're ready iff every project's are, and the time waited is the sum. It's empty if there's no Python file to
+	 *        collect from, so nothing was waited for.
 	 */
-	public record CollectedCalls(Map<String, Set<String>> calls, int resolved, int unresolved, int skippedOnError) {
+	public record CollectedCalls(Map<String, Set<String>> calls, int resolved, int unresolved, int skippedOnError,
+			Optional<AstManagerWait> astManagerWait) {
+	}
+
+	/**
+	 * The outcome of waiting for PyDev to restore a project's modules.
+	 *
+	 * @param ready True iff the modules were restored when the wait ended.
+	 * @param elapsedMillis How long the wait lasted, in milliseconds.
+	 */
+	public record AstManagerWait(boolean ready, long elapsedMillis) {
+
+		/** The outcome for a project that wasn't waited for. */
+		public static final AstManagerWait NOT_WAITED = new AstManagerWait(false, 0);
+
+		/**
+		 * Returns the outcome of this wait followed by the given later one: the modules are ready as the later wait found them, and the
+		 * time waited is both waits'.
+		 *
+		 * @param later The wait that came after this one.
+		 * @return The outcome of both waits.
+		 */
+		public AstManagerWait then(AstManagerWait later) {
+			return new AstManagerWait(later.ready(), this.elapsedMillis() + later.elapsedMillis());
+		}
 	}
 
 	/**
@@ -283,13 +311,23 @@ public class Util {
 		CallCounts counts = new CallCounts();
 
 		// A cheap guard: the evaluator already waits for each project it evaluates before looking anything up.
-		pythonFiles.stream().map(Util::getPythonNature).filter(Objects::nonNull).distinct()
-				.forEach(nature -> waitForAstManager(nature, AST_MANAGER_TIMEOUT));
+		List<PythonNature> natures = pythonFiles.stream().map(Util::getPythonNature).filter(Objects::nonNull).distinct().toList();
+		boolean ready = true;
+		long elapsedMillis = 0;
+
+		for (PythonNature nature : natures) {
+			AstManagerWait wait = waitForAstManager(nature, AST_MANAGER_TIMEOUT);
+			ready &= wait.ready();
+			elapsedMillis += wait.elapsedMillis();
+		}
+
+		Optional<AstManagerWait> astManagerWait = natures.isEmpty() ? Optional.empty()
+				: Optional.of(new AstManagerWait(ready, elapsedMillis));
 
 		for (IFile pythonFile : pythonFiles)
 			collectCalls(pythonFile, resolver, ret, counts, progress.split(1));
 
-		return new CollectedCalls(ret, counts.resolved, counts.unresolved, counts.skippedOnError);
+		return new CollectedCalls(ret, counts.resolved, counts.unresolved, counts.skippedOnError, astManagerWait);
 	}
 
 	/**
@@ -299,9 +337,9 @@ public class Util {
 	 *
 	 * @param nature The nature whose modules to wait for.
 	 * @param timeout How long to wait, in milliseconds.
-	 * @return True iff the nature's modules are restored.
+	 * @return Whether the nature's modules are restored, and how long the wait lasted.
 	 */
-	public static boolean waitForAstManager(PythonNature nature, long timeout) {
+	public static AstManagerWait waitForAstManager(PythonNature nature, long timeout) {
 		long start = System.nanoTime();
 		long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeout);
 
@@ -312,12 +350,14 @@ public class Util {
 			Thread.currentThread().interrupt();
 		}
 
-		if (nature.getAstManager() != null)
-			return true;
+		boolean ready = nature.getAstManager() != null;
+		AstManagerWait ret = new AstManagerWait(ready, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
 
-		LOG.warn(String.format("PyDev hasn't restored the modules of project: %s after waiting up to %d ms; its calls may not resolve.",
-				nature.getProject(), timeout));
-		return false;
+		if (!ready)
+			LOG.warn(String.format("PyDev hasn't restored the modules of project: %s after waiting up to %d ms; its calls may not resolve.",
+					nature.getProject(), timeout));
+
+		return ret;
 	}
 
 	/**

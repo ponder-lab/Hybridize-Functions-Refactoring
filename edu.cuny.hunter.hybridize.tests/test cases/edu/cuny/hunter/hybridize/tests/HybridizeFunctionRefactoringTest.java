@@ -182,6 +182,7 @@ import edu.cuny.hunter.hybridize.core.analysis.Transformation;
 import edu.cuny.hunter.hybridize.core.analysis.Util;
 import edu.cuny.hunter.hybridize.core.refactorings.HybridizeFunctionRefactoringProcessor;
 import edu.cuny.hunter.hybridize.core.utils.RefactoringAvailabilityTester;
+import edu.cuny.hunter.hybridize.core.utils.Util.AstManagerWait;
 import edu.cuny.hunter.hybridize.core.utils.Util.CollectedCalls;
 
 @SuppressWarnings("restriction")
@@ -21889,7 +21890,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 	/**
 	 * Test for #1360. When PyDev hasn't restored a project's modules, the wait for them ends at its bound, or when it's interrupted, and is
-	 * logged, rather than letting every call's resolution fail on the missing modules unnoticed.
+	 * logged, rather than letting every call's resolution fail on the missing modules unnoticed. Each wait reports whether the modules are
+	 * ready and how long it lasted.
 	 */
 	@Test
 	public void testCalls7() throws Exception {
@@ -21899,7 +21901,9 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 		this.inProject(Map.of("A.py", getAbsolutePath(this.getInputTestFileName("A"))), project -> {
 			PythonNature nature = PythonNature.getPythonNature(project);
-			assertTrue("The restored modules are found at once.", edu.cuny.hunter.hybridize.core.utils.Util.waitForAstManager(nature, 0));
+			AstManagerWait atOnce = edu.cuny.hunter.hybridize.core.utils.Util.waitForAstManager(nature, 0);
+			assertTrue("The restored modules are found at once.", atOnce.ready());
+			assertTrue("A wait that finds the modules at once lasts no time to speak of: " + atOnce, atOnce.elapsedMillis() < 1_000);
 
 			ICodeCompletionASTManager astManager = nature.getAstManager();
 			nature.setAstManager(null);
@@ -21907,14 +21911,19 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 			try {
 				long start = System.nanoTime();
-				assertFalse("Missing modules end the wait at its bound.",
-						edu.cuny.hunter.hybridize.core.utils.Util.waitForAstManager(nature, 300));
-				assertTrue("The wait lasts until its bound.", System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(300));
+				AstManagerWait bounded = edu.cuny.hunter.hybridize.core.utils.Util.waitForAstManager(nature, 300);
+				long measured = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+				assertFalse("Missing modules end the wait at its bound.", bounded.ready());
+				assertTrue("The wait lasts until its bound.", measured >= 300);
+				assertTrue("The wait reports lasting until its bound: " + bounded, bounded.elapsedMillis() >= 300);
+				assertTrue("The wait reports no more than it lasted: " + bounded + ", measured: " + measured,
+						bounded.elapsedMillis() <= measured);
 
 				Thread.currentThread().interrupt();
-				assertFalse("Missing modules end an interrupted wait.",
-						edu.cuny.hunter.hybridize.core.utils.Util.waitForAstManager(nature, 60_000));
+				AstManagerWait interrupted = edu.cuny.hunter.hybridize.core.utils.Util.waitForAstManager(nature, 60_000);
+				assertFalse("Missing modules end an interrupted wait.", interrupted.ready());
 				assertTrue("The interrupt is kept.", Thread.interrupted());
+				assertTrue("An interrupted wait reports ending early: " + interrupted, interrupted.elapsedMillis() < 10_000);
 			} finally {
 				utilLog.removeLogListener(listener);
 				nature.setAstManager(astManager);
@@ -21973,6 +21982,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertEquals("`add_four(3)` and both calls of `add_five` are resolved.", 3, collected.resolved());
 		assertEquals("`add_three(2)` is unresolved.", 1, collected.unresolved());
 		assertEquals("`add_one(1)` and `add_two(...)` are skipped on an error.", 2, collected.skippedOnError());
+		assertTrue("The modules are ready when the calls are collected.", collected.astManagerWait().orElseThrow().ready());
 
 		List<IStatus> skipped = captured.stream().filter(s -> s.getMessage().startsWith("Left out function call expression: ")).toList();
 
@@ -21996,6 +22006,60 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertEquals("Only the unresolved call is logged as unresolved: " + unresolved, 1, unresolved.size());
 		assertEquals("An unresolved call stays informational.", IStatus.INFO, unresolved.get(0).getSeverity());
 		assertSame("The unresolved call is logged with its exception.", noDeclaringModuleException, unresolved.get(0).getException());
+	}
+
+	/**
+	 * Test for #1360. The calls report whether PyDev had restored the modules of the project they're collected from, and how long the
+	 * collection waited for them, so a project whose calls went unresolved for want of its modules can be told from one with none to
+	 * resolve. Modules restored during the wait are reported ready, after the time it took. A project with no Python file isn't waited for,
+	 * and a later wait's readiness decides over an earlier one's.
+	 */
+	@Test
+	public void testCalls9() throws Exception {
+		edu.cuny.hunter.hybridize.core.utils.Util.CallResolver resolver = (call, moduleName, file, selection, nature, monitor) -> NodeUtils
+				.getFullRepresentationString(call.func);
+		Path a = getAbsolutePath(this.getInputTestFileName("A"));
+
+		CollectedCalls collected = this.inProject(Map.of("A.py", a), project -> {
+			PythonNature nature = PythonNature.getPythonNature(project);
+			ICodeCompletionASTManager astManager = nature.getAstManager();
+			nature.setAstManager(null);
+
+			Thread restorer = new Thread(() -> {
+				try {
+					Thread.sleep(500);
+				} catch (InterruptedException _) {
+					Thread.currentThread().interrupt();
+				} finally {
+					nature.setAstManager(astManager);
+				}
+			});
+
+			try {
+				restorer.start();
+				return edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, resolver, new NullProgressMonitor());
+			} finally {
+				restorer.join();
+				nature.setAstManager(astManager);
+			}
+		});
+
+		assertEquals(Map.of("add_one", Set.of("add_one")), collected.calls());
+		AstManagerWait wait = collected.astManagerWait().orElseThrow();
+		assertTrue("Modules restored during the wait are ready: " + wait, wait.ready());
+		assertTrue("The wait lasts until the modules are restored: " + wait, wait.elapsedMillis() >= 400);
+
+		CollectedCalls none = this.inProject(Map.of("B.txt", a),
+				project -> edu.cuny.hunter.hybridize.core.utils.Util.getCalls(project, resolver, new NullProgressMonitor()));
+
+		assertEquals(Map.of(), none.calls());
+		assertEquals("A project with no Python file isn't waited for.", Optional.empty(), none.astManagerWait());
+
+		assertEquals("The later wait decides readiness, and both waits count.", new AstManagerWait(true, 60_005),
+				new AstManagerWait(false, 60_000).then(new AstManagerWait(true, 5)));
+		assertEquals("The later wait decides readiness either way.", new AstManagerWait(false, 15),
+				new AstManagerWait(true, 10).then(new AstManagerWait(false, 5)));
+		assertEquals("A project not waited for reads not ready, after no time.", new AstManagerWait(false, 0), AstManagerWait.NOT_WAITED);
 	}
 
 	/**
