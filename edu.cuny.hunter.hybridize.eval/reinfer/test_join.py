@@ -684,6 +684,26 @@ class ResolvedCallsJoinTest(unittest.TestCase):
         self.assertFalse(row["plain"]["resolved calls shared"])
         self.assertEqual(row["plain"]["outcome"], "no-call-site:in-tree")
 
+    def test_a_subject_without_roots_reads_from_the_checkout_root(self):
+        subject = {k: v for k, v in self.SUBJECT.items() if k != "roots"}
+        functions, _, _ = join.join_subject(
+            subject, [self.record("Generator.inference", 2)], self.run, self.checkout
+        )
+        self.assertEqual(functions[0]["resolved calls"], 1)
+
+    def test_an_unparsable_file_leaves_the_shared_column_empty(self):
+        # The join's interpreter cannot read Python 2, yet the evaluator still reported the function.
+        with open(os.path.join(self.checkout, self.PATH), "a") as f:
+            f.write("print 'python 2'\n")
+        functions, _, _ = join.join_subject(
+            self.SUBJECT,
+            [self.record("Generator.inference", 2)],
+            self.run,
+            self.checkout,
+        )
+        self.assertEqual(functions[0]["resolved calls"], 1)
+        self.assertEqual(functions[0]["resolved calls shared"], "")
+
 
 class GroundTruthIdentityTest(unittest.TestCase):
     def record(self, file, ordinal):

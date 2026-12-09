@@ -527,12 +527,22 @@ def join_subject(
             checkout, record["qualname"], record["file"], record["def_line"]
         )
         if record["file"] not in trees:
-            with open(os.path.join(checkout, record["file"]), "rb") as f:
-                trees[record["file"]] = ast.parse(f.read())
+            # A file this interpreter cannot parse (Python 2 syntax, a bad encoding cookie) leaves the
+            # column unknown rather than stopping the join.
+            try:
+                with open(os.path.join(checkout, record["file"]), "rb") as f:
+                    trees[record["file"]] = ast.parse(f.read())
+            except (SyntaxError, ValueError):
+                trees[record["file"]] = None
         resolved = resolved_calls(
-            calls, record["qualname"], module_name(record["file"], subject["roots"])
+            calls,
+            record["qualname"],
+            module_name(record["file"], subject.get("roots", ["."])),
         )
-        shared = defines_more_than_once(trees[record["file"]], record["qualname"])
+        tree = trees[record["file"]]
+        shared = (
+            "" if tree is None else defines_more_than_once(tree, record["qualname"])
+        )
         absence = sorted({r["absence reason"] for r in absences.get(key, [])})
 
         also = ""
