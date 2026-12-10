@@ -12307,6 +12307,111 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Asserts that the function of the given identifier, decorated through an alias of {@code tf.function}, is hybrid and is refactored as
+	 * its twin, decorated with {@code tf.function} itself, is (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1364).
+	 *
+	 * @param functions The functions analyzed.
+	 * @param identifier The identifier of the function decorated through the alias.
+	 */
+	private static void assertHybridAsTwin(Set<Function> functions, String identifier) {
+		Function function = findFunction(functions, identifier);
+		Function twin = findFunction(functions, identifier + "_twin");
+
+		assertTrue("`" + identifier + "` is hybrid.", function.isHybrid());
+		assertFalse("`" + identifier + "`'s decorator is `tf.function` on every binding.", function.isConditionallyHybrid());
+		assertEquals("`" + identifier + "` is optimized as a hybrid function.", OPTIMIZE_HYBRID_FUNCTION, function.getRefactoring());
+		assertEquals("`" + identifier + "` passes what its twin passes.", twin.getPassingPrecondition(), function.getPassingPrecondition());
+		assertEquals("`" + identifier + "` is transformed as its twin is.", twin.getTransformations(), function.getTransformations());
+		assertFalse("`" + identifier + "` isn't converted to hybrid.", function.getTransformations().contains(CONVERT_TO_HYBRID));
+		assertEquals("`" + identifier + "` has its twin's status codes.",
+				Arrays.stream(twin.getStatus().getEntries()).map(RefactoringStatusEntry::getCode).collect(Collectors.toSet()),
+				Arrays.stream(function.getStatus().getEntries()).map(RefactoringStatusEntry::getCode).collect(Collectors.toSet()));
+	}
+
+	/**
+	 * A function decorated through an alias of {@code tf.function} is hybrid
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1364). {@code scale} is decorated as
+	 * {@code @tf_utils.function}, where {@code tf_utils.py} binds {@code function = tf.function}, and {@code shift} through
+	 * {@code fn = tf.function} in its own module. Each is refactored as its twin decorated with {@code tf.function} itself is.
+	 * {@code plain} is decorated through an alias of a function that isn't {@code tf.function}, and is eager.
+	 */
+	@Test
+	public void testHybridAliasUnconditional() throws Exception {
+		Set<Function> functions = this.getFunctions();
+
+		for (String identifier : List.of("scale", "shift"))
+			assertHybridAsTwin(functions, identifier);
+
+		Function plain = findFunction(functions, "plain");
+		assertFalse("`plain` is eager.", plain.isHybrid());
+		assertEquals("`plain` may be converted to hybrid.", CONVERT_EAGER_FUNCTION_TO_HYBRID, plain.getRefactoring());
+	}
+
+	/**
+	 * A function decorated through a name that is {@code tf.function} under TensorFlow 2 and another function under TensorFlow 1, as
+	 * tf_geometric's {@code tf_utils.function} is, is hybrid, but no refactoring is offered for it
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1364). Converting it to hybrid would stack a second
+	 * {@code tf.function} where the decorator is one, and removing or reconfiguring the decorator would change what it does under the other
+	 * binding.
+	 */
+	@Test
+	public void testHybridAliasConditional() throws Exception {
+		Function function = findFunction(this.getFunctions(), "predict_edge");
+
+		assertTrue("`predict_edge` is hybrid.", function.isHybrid());
+		assertTrue("`predict_edge`'s decorator may be something else.", function.isConditionallyHybrid());
+		assertEquals("`predict_edge` isn't offered conversion to hybrid.", OPTIMIZE_HYBRID_FUNCTION, function.getRefactoring());
+		assertNotNull("`predict_edge` fails with IS_CONDITIONALLY_HYBRID.",
+				function.getStatus().getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.IS_CONDITIONALLY_HYBRID.getCode()));
+		assertNull("`predict_edge` passes no precondition.", function.getPassingPrecondition());
+		assertTrue("`predict_edge` isn't transformed.", function.getTransformations().isEmpty());
+	}
+
+	/**
+	 * A function decorated through a name that an assignment binds, where the assignment can't be followed to what it binds, isn't offered
+	 * conversion to hybrid, since the decorator may be {@code tf.function}
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1364). In {@code tf_utils.py}, {@code scale}'s
+	 * {@code jit_function} is {@code functools.partial(tf.function, jit_compile=True)}, which is {@code tf.function}, and {@code shift}'s
+	 * {@code plain_function} is a call's result, which is a plain wrapper. {@code halve}'s {@code late_function} is bound to a name that
+	 * only a write to {@code globals()} binds, so the name's lookup fails. {@code negate}'s {@code f9} is a chain of nine aliases of
+	 * {@code tf.function}, one more than the lookup follows ({@code MAX_ALIAS_DEPTH}). {@code double}'s {@code f8}, a chain of eight, is
+	 * followed to {@code tf.function}, and is hybrid.
+	 */
+	@Test
+	public void testHybridAliasUnfollowable() throws Exception {
+		Set<Function> functions = this.getFunctions();
+
+		for (String identifier : List.of("scale", "shift", "halve", "negate")) {
+			Function function = findFunction(functions, identifier);
+			assertFalse("`" + identifier + "` isn't known to be hybrid.", function.isHybrid());
+			assertTrue("`" + identifier + "`'s decorator may be `tf.function`.", function.hasUndeterminableDecorator());
+			assertEquals("`" + identifier + "` is eager.", CONVERT_EAGER_FUNCTION_TO_HYBRID, function.getRefactoring());
+			assertNotNull("`" + identifier + "` fails with HAS_UNDETERMINABLE_DECORATOR.", function.getStatus()
+					.getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_UNDETERMINABLE_DECORATOR.getCode()));
+			assertNull("`" + identifier + "` passes no precondition.", function.getPassingPrecondition());
+			assertTrue("`" + identifier + "` isn't transformed.", function.getTransformations().isEmpty());
+		}
+
+		Function doubled = findFunction(functions, "double");
+		assertTrue("`double`'s chain of aliases is followed to `tf.function`.", doubled.isHybrid());
+		assertFalse("`double`'s decorator is known.", doubled.hasUndeterminableDecorator());
+	}
+
+	/**
+	 * A function decorated through an alias of {@code tf.function} imported from another module is hybrid
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1364). {@code tf_utils.py} binds
+	 * {@code function = tf.function}, {@code scale} is decorated after {@code from tf_utils import function}, and {@code shift} after
+	 * {@code from tf_utils import function as tf_function}. Each is refactored as its twin decorated with {@code tf.function} itself is.
+	 */
+	@Test
+	public void testHybridAliasImported() throws Exception {
+		Set<Function> functions = this.getFunctions();
+
+		for (String identifier : List.of("scale", "shift"))
+			assertHybridAsTwin(functions, identifier);
+	}
+
+	/**
 	 * Regression guard against a destructuring assignment whose left-hand side rebinds the name being destructured losing every field but
 	 * the first (fixed by <a href="https://github.com/wala/ML/issues/819">wala/ML#819</a>, released in Ariadne 0.52.79). Through 0.52.78
 	 * the read that followed the rebinding was carried to field 0's definition, so field 1 was read out of field 0's result rather than out

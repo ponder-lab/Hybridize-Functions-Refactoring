@@ -1073,7 +1073,34 @@ public class Function {
 	}
 
 	/**
-	 * True iff the given decorator is a hybridization decorator.
+	 * Whether a decorator is {@code tf.function} at run time.
+	 */
+	private enum Hybridity {
+
+		/** The decorator is {@code tf.function}. */
+		HYBRID,
+
+		/** The decorator may be {@code tf.function} or something else, by which of its name's bindings runs. */
+		CONDITIONALLY_HYBRID,
+
+		/**
+		 * The decorator's name is bound by an assignment that can't be followed to what it binds, such as one of a call's result, and by no
+		 * binding found to be {@code tf.function}, so whether it is {@code tf.function} isn't known.
+		 */
+		UNDETERMINABLE,
+
+		/** The decorator isn't {@code tf.function}. */
+		NOT_HYBRID
+	}
+
+	/**
+	 * Whether the given decorator is a hybridization decorator: {@code tf.function}, spelled directly or through names the program binds to
+	 * it (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1364). A decorator whose FQN isn't {@code tf.function}'s is
+	 * followed through each assignment PyDev finds of its name, such as {@code function = tf.function} in another module
+	 * ({@link Util#getBoundFullyQualifiedNames}). It is {@code tf.function} when every binding found is, and may be when only some are, as
+	 * when the branches of an {@code if} bind the name to {@code tf.function} and to another function. When no binding found is
+	 * {@code tf.function} but an assignment found can't be followed, such as one of a call's result, whether it is isn't known. A decorator
+	 * with no definition at all isn't followed: its lookup throws.
 	 *
 	 * @param decorator The {@link decoratorsType} in question.
 	 * @param containingModuleName The name of the module where the decorator is used.
@@ -1081,12 +1108,12 @@ public class Function {
 	 * @param selection The {@link PySelection} containing the decorator.
 	 * @param nature The {@link IPythonNature} to use.
 	 * @param monitor The IProgressMonitor to use.
-	 * @return The FQN of the given {@link decoratorsType}.
+	 * @return Whether the decorator is {@code tf.function}.
 	 * @throws AmbiguousDeclaringModuleException If the definition of the decorator is ambiguous.
 	 * @throws BadLocationException When the containing entities cannot be parsed.
 	 * @throws NoDeclaringModuleException When a declaring module can't be found.
 	 */
-	private static boolean isHybrid(decoratorsType decorator, String containingModuleName, File containingFile, PySelection selection,
+	private static Hybridity getHybridity(decoratorsType decorator, String containingModuleName, File containingFile, PySelection selection,
 			IPythonNature nature, IProgressMonitor monitor)
 			throws BadLocationException, AmbiguousDeclaringModuleException, NoDeclaringModuleException {
 		String decoratorFQN = Util.getFullyQualifiedName(decorator, containingModuleName, containingFile, selection, nature, monitor);
@@ -1095,10 +1122,23 @@ public class Function {
 
 		// if this function is decorated with "tf.function."
 		if (decoratorFQN.equals(TF_FUNCTION_FQN))
-			return true;
+			return Hybridity.HYBRID;
 
-		LOG.info(decoratorFQN + " does not equal " + TF_FUNCTION_FQN + ".");
-		return false;
+		// A generated decorator names no definition to follow.
+		if (Util.isGenerated(decorator))
+			return Hybridity.NOT_HYBRID;
+
+		Set<String> bound = Util.getBoundFullyQualifiedNames(Util.getExpressionFromFunction(decorator), selection, containingModuleName,
+				containingFile, nature, monitor);
+
+		if (!bound.contains(TF_FUNCTION_FQN)) {
+			LOG.info(decoratorFQN + " is bound to: " + bound + ", none of which is " + TF_FUNCTION_FQN + ".");
+			// An assignment of the name that can't be followed may bind it to tf.function, as `functools.partial(tf.function, ...)` does.
+			return bound.contains(Util.UNFOLLOWED_BINDING) ? Hybridity.UNDETERMINABLE : Hybridity.NOT_HYBRID;
+		}
+
+		LOG.info(decoratorFQN + " is bound to: " + bound + ".");
+		return bound.size() == 1 ? Hybridity.HYBRID : Hybridity.CONDITIONALLY_HYBRID;
 	}
 
 	private boolean alwaysFollowTypeHints;
@@ -1492,6 +1532,19 @@ public class Function {
 	private decoratorsType hybridDecorator;
 
 	/**
+	 * True iff {@link #hybridDecorator} may be {@code tf.function} or something else, by which of its name's bindings runs, such as an
+	 * alias that one branch of an {@code if} binds to {@code tf.function} and the other to another function (issue 1364).
+	 */
+	private boolean conditionallyHybrid;
+
+	/**
+	 * A decorator of this {@link Function} whose name is bound by an assignment that can't be followed to what it binds, such as
+	 * {@code function = functools.partial(tf.function, jit_compile=True)}, and by no binding found to be {@code tf.function}, or
+	 * {@code null} if there is none (issue 1364). Whether it is {@code tf.function} isn't known.
+	 */
+	private decoratorsType undeterminableDecorator;
+
+	/**
 	 * Why a decorator's name can't be resolved, for the {@link Information#UNRESOLVED_DECORATOR} entry, keyed by the exception the lookup
 	 * throws.
 	 */
@@ -1705,7 +1758,14 @@ public class Function {
 	 * @see #getStatus()
 	 */
 	public void check() {
-		if (!this.isHybrid()) { // Eager. Table 1.
+		if (!this.isHybrid() && this.undeterminableDecorator != null) {
+			// A decorator that may be tf.function, through an assignment that can't be followed (issue 1364). Converting the function to
+			// hybrid would stack a second tf.function where the decorator is one.
+			this.setRefactoring(CONVERT_EAGER_FUNCTION_TO_HYBRID);
+			this.addFailure(PreconditionFailure.HAS_UNDETERMINABLE_DECORATOR,
+					"Can't hybridize a function whose decorator `" + getFullRepresentationString(this.undeterminableDecorator.func)
+							+ "` may be tf.function: an assignment binding its name can't be followed to what it binds.");
+		} else if (!this.isHybrid()) { // Eager. Table 1.
 			this.setRefactoring(CONVERT_EAGER_FUNCTION_TO_HYBRID);
 
 			if (this.getHasTensorParameter() != null && this.getHasTensorParameter()) {
@@ -1987,6 +2047,13 @@ public class Function {
 				if (this.isRecursive() != null && this.isRecursive())
 					this.addFailure(PreconditionFailure.IS_RECURSIVE, "Can't hybridize a recursive function.");
 			}
+		} else if (this.isConditionallyHybrid()) {
+			// The decorator may be tf.function or something else, by which of its name's bindings runs (issue 1364). Adding a tf.function
+			// would stack a second one where the decorator is tf.function, and removing or reconfiguring the decorator would change, or
+			// break, what it does where it is something else. So no refactoring is offered.
+			this.setRefactoring(OPTIMIZE_HYBRID_FUNCTION);
+			this.addFailure(PreconditionFailure.IS_CONDITIONALLY_HYBRID,
+					"Can't refactor a function whose decorator may be tf.function or something else, by which of its name's bindings runs.");
 		} else { // Hybrid. Use table 2.
 			this.setRefactoring(OPTIMIZE_HYBRID_FUNCTION);
 
@@ -2197,6 +2264,8 @@ public class Function {
 		// marked hybrid with stale `hybridizationParameters`. Function lifetime is currently per-refactoring-invocation
 		// so re-computation isn't reachable today, but the reset is cheap and removes a reasoning hazard.
 		this.hybridDecorator = null;
+		this.conditionallyHybrid = false;
+		this.undeterminableDecorator = null;
 		this.hybridizationParameters = null;
 
 		FunctionDefinition functionDefinition = this.getFunctionDefinition();
@@ -2223,11 +2292,11 @@ public class Function {
 				PySelection selection = null;
 
 				// if this function is decorated with "tf.function."
-				boolean hybrid = false;
+				Hybridity hybridity = Hybridity.NOT_HYBRID;
 
 				try {
 					selection = Util.getSelection(decorator, document);
-					hybrid = isHybrid(decorator, containingModuleName, containingFile, selection, nature, monitor);
+					hybridity = getHybridity(decorator, containingModuleName, containingFile, selection, nature, monitor);
 				} catch (AmbiguousDeclaringModuleException | BadLocationException | NoDeclaringModuleException
 						| NoTextSelectionException e) {
 					String selectedText = null;
@@ -2257,8 +2326,12 @@ public class Function {
 					this.addUnresolvedDecorator(decorator, e);
 				}
 
-				if (hybrid)
+				if (hybridity == Hybridity.UNDETERMINABLE)
+					this.undeterminableDecorator = decorator;
+				else if (hybridity != Hybridity.NOT_HYBRID) {
 					this.hybridDecorator = decorator;
+					this.conditionallyHybrid = hybridity == Hybridity.CONDITIONALLY_HYBRID;
+				}
 				monitor.worked(1);
 			}
 		}
@@ -5660,6 +5733,29 @@ public class Function {
 		return this.hybrid;
 	}
 
+	/**
+	 * True iff this {@link Function}'s hybridization decorator may be {@code tf.function} or something else, by which of its name's
+	 * bindings runs (issue 1364). Such a function is hybrid ({@link #isHybrid()}), and fails
+	 * {@link PreconditionFailure#IS_CONDITIONALLY_HYBRID}.
+	 *
+	 * @return True iff the decorator making this function hybrid may also be something else.
+	 */
+	public boolean isConditionallyHybrid() {
+		return this.conditionallyHybrid;
+	}
+
+	/**
+	 * True iff this {@link Function} has a decorator that may be {@code tf.function} through an assignment that can't be followed to what
+	 * it binds (issue 1364). Such a function, when no other decorator makes it hybrid, fails
+	 * {@link PreconditionFailure#HAS_UNDETERMINABLE_DECORATOR}.
+	 *
+	 * @return True iff a decorator's name is bound by an assignment that can't be followed, and by no binding found to be
+	 *         {@code tf.function}.
+	 */
+	public boolean hasUndeterminableDecorator() {
+		return this.undeterminableDecorator != null;
+	}
+
 	public Boolean isRecursive() {
 		return this.recursive;
 	}
@@ -7769,7 +7865,7 @@ public class Function {
 
 	private List<TextEdit> convertToEager()
 			throws NoTextSelectionException, BadLocationException, AmbiguousDeclaringModuleException, NoDeclaringModuleException {
-		assert this.getDecoratorNames(null, false).contains(TF_FUNCTION_FQN) : "Already eager.";
+		assert this.hybridDecorator != null : "Already eager.";
 
 		// there can be more than one.
 		List<TextEdit> ret = new ArrayList<>();
@@ -7778,9 +7874,8 @@ public class Function {
 		FunctionDef functionDef = functionDefinition.getFunctionDef();
 
 		for (decoratorsType decorator : functionDef.decs) {
-			String fqn = this.getFQN(decorator, null);
-
-			if (fqn.equals(TF_FUNCTION_FQN)) {
+			// The hybridization decorator may be spelled through an alias of tf.function, whose FQN isn't tf.function's (issue 1364).
+			if (decorator == this.hybridDecorator || this.getFQN(decorator, null).equals(TF_FUNCTION_FQN)) {
 				IDocument doc = this.getContainingDocument();
 				int offset = getOffset(doc, decorator);
 				String fullRepresentationString = getFullRepresentationString(decorator.func);
@@ -8039,7 +8134,7 @@ public class Function {
 	}
 
 	private List<TextEdit> convertToHybrid() throws BadLocationException {
-		assert !this.getDecoratorNames(null, false).contains(TF_FUNCTION_FQN) : "Already hybrid.";
+		assert this.hybridDecorator == null : "Already hybrid.";
 
 		List<TextEdit> ret = new ArrayList<>();
 
@@ -8097,7 +8192,7 @@ public class Function {
 	 * @throws BadLocationException If a document offset cannot be resolved.
 	 */
 	private List<TextEdit> reconfigure() throws BadLocationException {
-		assert this.getDecoratorNames(null, false).contains(TF_FUNCTION_FQN) : "Not hybrid.";
+		assert this.hybridDecorator != null : "Not hybrid.";
 
 		List<TextEdit> ret = new ArrayList<>();
 
