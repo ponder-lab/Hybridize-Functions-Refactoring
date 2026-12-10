@@ -17921,6 +17921,24 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * A module's field that a function of the module binds under a {@code global} declaration is rebound, though the module's body binds it
+	 * too (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1365). {@code state.py} binds {@code scale} at its top
+	 * level, and its {@code rescale} binds it again under {@code global scale}. {@code A.py} calls {@code state.rescale()} between two
+	 * calls of {@code apply}, which reads {@code state.scale}. Measured on TensorFlow 2.9.3, {@code apply} under {@code tf.function} prints
+	 * {@code 2.0} twice, where it prints {@code 2.0} and then {@code 3.0} eagerly.
+	 * <p>
+	 * The refusal rests on the engine writing a binding made under a {@code global} declaration as a field of the module object too, in the
+	 * function making it, which no module's body is, and which ponder-lab/ML#1400 adds. An engine that writes only the module body's
+	 * bindings as fields shows no writer but the body, so {@code apply} would be converted.
+	 */
+	@Test
+	public void testReboundStateReadsGlobalDeclaration() throws Exception {
+		Function apply = findFunction(this.getFunctions(), "apply");
+		assertRefusedForReboundState(apply,
+				"field `scale` of `.*state\\.py`, rebound by `Lscript state\\.py/rescale` at state\\.py:\\d+\\.");
+	}
+
+	/**
 	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1078: a function reaching a replica context's
 	 * {@code merge_call}, nested in a function a {@code tf.distribute.MirroredStrategy} runs per replica. Measured on TensorFlow 2.9.3 with
 	 * two logical CPU devices, with {@code strategy.run} called eagerly and from a {@code tf.function}: with {@code apply_step}, which
