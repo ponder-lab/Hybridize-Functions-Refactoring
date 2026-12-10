@@ -17849,6 +17849,96 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1365: a module's own top-level bindings are its set-up, not
+	 * a rebinding. {@code params.py} binds its constants once, as MusicTransformer's does, and {@code mask} and {@code prepend_sos} read
+	 * them through {@code import params as par}, {@code ends} through {@code from params import token_eos}. Measured on TensorFlow 2.9.3,
+	 * each, alone under {@code tf.function}, prints what it prints eagerly.
+	 * <p>
+	 * The case also pins the engine conventions the check reads: a module's top-level binding is a non-static field write on value number 1
+	 * of the module's body, and that value holds the object that an import of the module reads. Were either to change, the bindings would
+	 * be read as rebinding the fields, and these readers would be refused. That a binding's field is the one the readers read is pinned by
+	 * {@link #testReboundStateReadsModuleBodyCallsReader()}, whose rebinding is a binding of the module's body.
+	 */
+	@Test
+	public void testReboundStateReadsModuleConstants() throws Exception {
+		Set<Function> functions = this.getFunctions();
+
+		for (String identifier : List.of("mask", "prepend_sos", "ends")) {
+			Function function = findFunction(functions, identifier);
+			assertNotRefusedForReboundState(function);
+			assertEquals("`" + identifier + "` passes P1.", P1, function.getPassingPrecondition());
+		}
+	}
+
+	/**
+	 * A script that rebinds its global between two calls of a function reading it, {@code lr = 0.1; step(...); lr = 0.01; step(...)}
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1365). Measured on TensorFlow 2.9.3, {@code step} under
+	 * {@code tf.function} prints {@code 0.1} twice, where it prints {@code 0.1} and then {@code 0.01} eagerly.
+	 * <p>
+	 * TODO: Refuse {@code step}. It reads {@code lr} as a variable of its script, not as a field of the module object, and the check reads
+	 * fields only, so the script's bindings of the field, the second of which follows a call of {@code step}, never enter.
+	 */
+	@Test
+	public void testReboundStateReadsScriptGlobalRebound() throws Exception {
+		Function step = findFunction(this.getFunctions(), "step");
+		assertNotRefusedForReboundState(step);
+		assertEquals("`step` passes P1.", P1, step.getPassingPrecondition());
+	}
+
+	/**
+	 * A module whose body runs a function reading one of its fields before binding the field again
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1365). The body of {@code config.py} calls {@code scale}
+	 * between two bindings of {@code factor}, and imports {@code runner}, whose body calls {@code shift}, between two bindings of
+	 * {@code offset}. Measured on TensorFlow 2.9.3, {@code scale} and {@code shift}, each alone under {@code tf.function}, print
+	 * {@code 2.0} where they print {@code 3.0} eagerly, as the trace that the body's call makes keeps the first binding. {@code widen}
+	 * reads {@code margin}, which the body binds twice after those calls, which don't reach it, and only then calls {@code widen} itself.
+	 * It prints what it prints eagerly. Before the bindings, the body imports {@code scaling}, which imports {@code config} back; that
+	 * import doesn't run the body again, though the body reaches {@code widen}.
+	 */
+	@Test
+	public void testReboundStateReadsModuleBodyCallsReader() throws Exception {
+		Set<Function> functions = this.getFunctions("scaling");
+
+		for (Entry<String, String> reader : Map.of("scale", "factor", "shift", "offset").entrySet())
+			assertRefusedForReboundState(findFunction(functions, reader.getKey()),
+					"field `" + reader.getValue() + "` of `.*config\\.py`, rebound by `Lscript config\\.py` at config\\.py:\\d+\\.");
+
+		Function widen = findFunction(functions, "widen");
+		assertNotRefusedForReboundState(widen);
+		assertEquals("`widen` passes P1.", P1, widen.getPassingPrecondition());
+	}
+
+	/**
+	 * A module's field that another module binds is rebound, however the module itself binds it
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1365). {@code A.py} rebinds {@code params.lr}, as
+	 * {@code par.lr}, between two calls of {@code step}. Measured on TensorFlow 2.9.3, {@code step} under {@code tf.function} prints
+	 * {@code 0.1} twice, where it prints {@code 0.1} and then {@code 0.01} eagerly.
+	 */
+	@Test
+	public void testReboundStateReadsOtherModuleWrite() throws Exception {
+		Function step = findFunction(this.getFunctions(), "step");
+		assertRefusedForReboundState(step, "field `lr` of `.*params\\.py`, rebound by `Lscript A\\.py` at A\\.py:\\d+\\.");
+	}
+
+	/**
+	 * A module's field that a function of the module binds under a {@code global} declaration is rebound, though the module's body binds it
+	 * too (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1365). {@code state.py} binds {@code scale} at its top
+	 * level, and its {@code rescale} binds it again under {@code global scale}. {@code A.py} calls {@code state.rescale()} between two
+	 * calls of {@code apply}, which reads {@code state.scale}. Measured on TensorFlow 2.9.3, {@code apply} under {@code tf.function} prints
+	 * {@code 2.0} twice, where it prints {@code 2.0} and then {@code 3.0} eagerly.
+	 * <p>
+	 * The refusal rests on the engine writing a binding made under a {@code global} declaration as a field of the module object too, in the
+	 * function making it, which no module's body is, and which ponder-lab/ML#1400 adds. An engine that writes only the module body's
+	 * bindings as fields shows no writer but the body, so {@code apply} would be converted.
+	 */
+	@Test
+	public void testReboundStateReadsGlobalDeclaration() throws Exception {
+		Function apply = findFunction(this.getFunctions(), "apply");
+		assertRefusedForReboundState(apply,
+				"field `scale` of `.*state\\.py`, rebound by `Lscript state\\.py/rescale` at state\\.py:\\d+\\.");
+	}
+
+	/**
 	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1078: a function reaching a replica context's
 	 * {@code merge_call}, nested in a function a {@code tf.distribute.MirroredStrategy} runs per replica. Measured on TensorFlow 2.9.3 with
 	 * two logical CPU devices, with {@code strategy.run} called eagerly and from a {@code tf.function}: with {@code apply_step}, which
@@ -19244,9 +19334,9 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * shape of its {@code local_*} twin, whose number {@code A.py} binds itself: int32 from {@code tf.constant}, and int64 from
 	 * {@code np.array}, {@code np.full} and {@code np.append}.
 	 * <p>
-	 * TODO: The engine gives a value that a module binds by assignment no value where another module reads it
-	 * (https://github.com/wala/ML/issues/1243), so each {@code imported_*} tensor has an unknown dtype, and no input signature is inferred
-	 * for a function receiving one. Expect what the {@code local_*} twin reads once a release carries a fix.
+	 * The engine writes a value that a module binds by assignment as a field of the module object, which another module's import reads
+	 * (https://github.com/wala/ML/issues/1243), so each {@code imported_*} tensor reads what its {@code local_*} twin does, and an input
+	 * signature is inferred for each function appending to an array.
 	 */
 	@Test
 	public void testImportedModuleValueDtype() throws Exception {
@@ -19264,19 +19354,21 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertEquals("Appending an `int` that a function of the other module returns keeps int64.", "INT64[Constant,5]",
 				renderedParameter(functions, "imported_call_append"));
 
-		// Today, the same number read from the other module's top level has no dtype.
-		assertEquals("A tensor of an imported `int` has no dtype or shape.", "UNKNOWN[TOP]",
+		// The same number read from the other module's top level has the dtype and shape of its local twin.
+		assertEquals("A tensor of an imported `int` is an int32 scalar.", "INT32[scalar]",
 				renderedParameter(functions, "imported_constant"));
-		assertEquals("An array of an imported `int` has no dtype or shape.", "UNKNOWN[TOP]",
-				renderedParameter(functions, "imported_array"));
-		assertEquals("An array filled with an imported `int` has no dtype.", "UNKNOWN[Constant,2]",
+		assertEquals("An array of an imported `int` is an int64 scalar.", "INT64[scalar]", renderedParameter(functions, "imported_array"));
+		assertEquals("An array filled with an imported `int` is int64.", "INT64[Constant,2]",
 				renderedParameter(functions, "imported_full"));
 
-		for (String name : List.of("imported_append", "from_imported_append", "imported_list_append")) {
-			assertEquals("`" + name + "` receives an array of no dtype or length.", "UNKNOWN[Unresolved]",
-					renderedParameter(functions, name));
-			assertTrue("No input signature is inferred for `" + name + "`.",
-					findFunction(functions, name).getInferredInputSignature().isEmpty());
+		// Appending one number makes five elements; appending the list of two makes six.
+		for (Entry<String, Integer> appended : Map.of("imported_append", 5, "from_imported_append", 5, "imported_list_append", 6)
+				.entrySet()) {
+			String name = appended.getKey();
+			int length = appended.getValue();
+			assertEquals("`" + name + "` receives an int64 array.", "INT64[Constant," + length + "]", renderedParameter(functions, name));
+			assertEquals("An input signature is inferred for `" + name + "`.", "[tf.TensorSpec(shape=(" + length + ",), dtype=tf.int64)]",
+					findFunction(functions, name).getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
 		}
 	}
 
