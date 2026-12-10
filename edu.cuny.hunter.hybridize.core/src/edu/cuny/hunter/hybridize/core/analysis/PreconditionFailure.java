@@ -544,7 +544,19 @@ public enum PreconditionFailure {
 	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352">Issue 1352</a>
 	 * @see <a href="https://github.com/wala/ML/issues/1433">wala/ML issue 1433</a>
 	 */
-	IS_SAVED_MODEL_SIGNATURE(51);
+	IS_SAVED_MODEL_SIGNATURE(51),
+
+	/**
+	 * The function's decorator may be {@code tf.function} or something else, by which of its name's bindings runs: a name the program binds
+	 * to {@code tf.function} on one path and to another function on another, as a module does that binds {@code function} to
+	 * {@code tf.function} under TensorFlow 2 and to a function warning that it's disabled under TensorFlow 1. The function is hybrid where
+	 * the decorator is {@code tf.function}, so converting it to hybrid would stack a second {@code tf.function} there. Removing or
+	 * reconfiguring the decorator would change what it does where it is something else, or pass that function arguments it may not take. No
+	 * refactoring is offered.
+	 *
+	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1364">Issue 1364</a>
+	 */
+	IS_CONDITIONALLY_HYBRID(52);
 
 	static {
 		// check that the codes are unique.
