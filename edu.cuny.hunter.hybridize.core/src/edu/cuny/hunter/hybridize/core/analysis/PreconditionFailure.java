@@ -556,7 +556,19 @@ public enum PreconditionFailure {
 	 *
 	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1364">Issue 1364</a>
 	 */
-	IS_CONDITIONALLY_HYBRID(52);
+	IS_CONDITIONALLY_HYBRID(52),
+
+	/**
+	 * The eager function's decorator may be {@code tf.function}: its name is bound by an assignment that can't be followed to what it
+	 * binds, and by no binding found to be {@code tf.function}. Such an assignment binds a value other than a name, such as
+	 * {@code functools.partial(tf.function, jit_compile=True)} or another call's result, unpacks, lies past the chain of assignments
+	 * followed, or binds a name whose own lookup fails. Converting the function to hybrid would stack a second {@code tf.function} where
+	 * the decorator is one, so it isn't offered. A decorator with no definition at all keeps the function eager, as before, since nothing
+	 * shows that it is an alias.
+	 *
+	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1364">Issue 1364</a>
+	 */
+	HAS_UNDETERMINABLE_DECORATOR(53);
 
 	static {
 		// check that the codes are unique.

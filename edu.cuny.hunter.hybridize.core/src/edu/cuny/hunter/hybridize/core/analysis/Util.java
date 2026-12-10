@@ -198,20 +198,24 @@ public class Util {
 		return pointers;
 	}
 
-	/** How many assignments {@link #getBoundFullyQualifiedNames} follows from a name before taking the name itself. */
-	private static final int MAX_ALIAS_DEPTH = 8;
+	/** How many assignments {@link #getBoundFullyQualifiedNames} follows from a name before it stops following them. */
+	static final int MAX_ALIAS_DEPTH = 8;
 
-	/** What {@link #getBoundFullyQualifiedNames} gives for a value whose definition can't be followed. */
-	static final String UNRESOLVED_BINDING = "<unresolved>";
+	/**
+	 * What {@link #getBoundFullyQualifiedNames} gives for an assignment it found but couldn't follow to what it binds: one whose value
+	 * isn't a name, such as {@code functools.partial(tf.function, jit_compile=True)} or the result of another call, one that unpacks, one
+	 * past {@link #MAX_ALIAS_DEPTH} assignments, and one whose value's lookup fails. A name with no definition at all isn't one: its lookup
+	 * throws, as it does for its FQN.
+	 */
+	static final String UNFOLLOWED_BINDING = "<unfollowed>";
 
 	/**
 	 * The FQNs of what the given name may be bound to at run time. Each definition PyDev finds for it gives one or more. An assignment of
 	 * another name, such as {@code function = tf.function}, gives what that name may be bound to, followed in the module making the
-	 * assignment. Any other definition gives the FQN of the name in the module defining it, as
+	 * assignment. Any other definition, such as a {@code def}, gives the FQN of the name in the module defining it, as
 	 * {@link #getFullyQualifiedName(SimpleNode, String, File, PySelection, IPythonNature, IProgressMonitor)} does. A name that more than
-	 * one assignment binds, as in the two branches of an {@code if}, has a definition for each. An assignment of anything but a name, such
-	 * as the result of a call, gives the FQN of the name it binds, and one whose value can't be looked up gives
-	 * {@link #UNRESOLVED_BINDING}.
+	 * one assignment binds, as in the two branches of an {@code if}, has a definition for each. An assignment that can't be followed gives
+	 * {@link #UNFOLLOWED_BINDING}.
 	 *
 	 * @param node The name, a {@link Name} or an {@link Attribute}.
 	 * @param selection The {@link PySelection} of {@code node}.
@@ -252,8 +256,14 @@ public class Util {
 			IModule module = definition.module;
 			File file = module.getFile();
 
-			if (!(definition instanceof AssignDefinition assign) || file == null || depth >= MAX_ALIAS_DEPTH) {
+			if (!(definition instanceof AssignDefinition assign)) {
 				ret.add(module.getName() + "." + NodeUtils.getRepresentationString(node));
+				continue;
+			}
+
+			if (file == null || depth >= MAX_ALIAS_DEPTH) {
+				LOG.info("Not following assignment: " + assign + " past " + depth + " assignment(s).");
+				ret.add(UNFOLLOWED_BINDING);
 				continue;
 			}
 
@@ -285,13 +295,17 @@ public class Util {
 								: new Document(Files.readString(otherFile.toPath(), UTF_8));
 						addBoundFullyQualifiedNames(other.nodeValue, findDefinitions(getSelection(other.nodeValue, otherDocument),
 								other.module.getName(), otherFile, nature, monitor), nature, monitor, depth + 1, seen, ret);
+					} else if (bound instanceof AssignDefinition other) {
+						// An assignment that unpacks, or of a value other than a name, such as a call's result.
+						LOG.info("Can't follow assignment: " + other + " of a value other than a name.");
+						ret.add(UNFOLLOWED_BINDING);
 					} else
-						// A binding by a def, a class, an import, unpacking, or a value other than a name.
+						// A binding by a def, a class, or an import.
 						ret.add(bound.module.getName() + "." + NodeUtils.getRepresentationString(node));
 				}
 			} catch (IOException | NoTextSelectionException | NoDeclaringModuleException | BadLocationException e) {
 				LOG.info("Can't follow assignment: " + assign + ".", e);
-				ret.add(UNRESOLVED_BINDING);
+				ret.add(UNFOLLOWED_BINDING);
 			}
 		}
 	}

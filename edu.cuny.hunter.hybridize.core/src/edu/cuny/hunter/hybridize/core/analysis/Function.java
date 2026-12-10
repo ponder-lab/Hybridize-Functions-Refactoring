@@ -1083,6 +1083,12 @@ public class Function {
 		/** The decorator may be {@code tf.function} or something else, by which of its name's bindings runs. */
 		CONDITIONALLY_HYBRID,
 
+		/**
+		 * The decorator's name is bound by an assignment that can't be followed to what it binds, such as one of a call's result, and by no
+		 * binding found to be {@code tf.function}, so whether it is {@code tf.function} isn't known.
+		 */
+		UNDETERMINABLE,
+
 		/** The decorator isn't {@code tf.function}. */
 		NOT_HYBRID
 	}
@@ -1092,7 +1098,9 @@ public class Function {
 	 * it (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1364). A decorator whose FQN isn't {@code tf.function}'s is
 	 * followed through each assignment PyDev finds of its name, such as {@code function = tf.function} in another module
 	 * ({@link Util#getBoundFullyQualifiedNames}). It is {@code tf.function} when every binding found is, and may be when only some are, as
-	 * when the branches of an {@code if} bind the name to {@code tf.function} and to another function.
+	 * when the branches of an {@code if} bind the name to {@code tf.function} and to another function. When no binding found is
+	 * {@code tf.function} but an assignment found can't be followed, such as one of a call's result, whether it is isn't known. A decorator
+	 * with no definition at all isn't followed: its lookup throws.
 	 *
 	 * @param decorator The {@link decoratorsType} in question.
 	 * @param containingModuleName The name of the module where the decorator is used.
@@ -1125,7 +1133,8 @@ public class Function {
 
 		if (!bound.contains(TF_FUNCTION_FQN)) {
 			LOG.info(decoratorFQN + " is bound to: " + bound + ", none of which is " + TF_FUNCTION_FQN + ".");
-			return Hybridity.NOT_HYBRID;
+			// An assignment of the name that can't be followed may bind it to tf.function, as `functools.partial(tf.function, ...)` does.
+			return bound.contains(Util.UNFOLLOWED_BINDING) ? Hybridity.UNDETERMINABLE : Hybridity.NOT_HYBRID;
 		}
 
 		LOG.info(decoratorFQN + " is bound to: " + bound + ".");
@@ -1529,6 +1538,13 @@ public class Function {
 	private boolean conditionallyHybrid;
 
 	/**
+	 * A decorator of this {@link Function} whose name is bound by an assignment that can't be followed to what it binds, such as
+	 * {@code function = functools.partial(tf.function, jit_compile=True)}, and by no binding found to be {@code tf.function}, or
+	 * {@code null} if there is none (issue 1364). Whether it is {@code tf.function} isn't known.
+	 */
+	private decoratorsType undeterminableDecorator;
+
+	/**
 	 * Why a decorator's name can't be resolved, for the {@link Information#UNRESOLVED_DECORATOR} entry, keyed by the exception the lookup
 	 * throws.
 	 */
@@ -1742,7 +1758,14 @@ public class Function {
 	 * @see #getStatus()
 	 */
 	public void check() {
-		if (!this.isHybrid()) { // Eager. Table 1.
+		if (!this.isHybrid() && this.undeterminableDecorator != null) {
+			// A decorator that may be tf.function, through an assignment that can't be followed (issue 1364). Converting the function to
+			// hybrid would stack a second tf.function where the decorator is one.
+			this.setRefactoring(CONVERT_EAGER_FUNCTION_TO_HYBRID);
+			this.addFailure(PreconditionFailure.HAS_UNDETERMINABLE_DECORATOR,
+					"Can't hybridize a function whose decorator `" + getFullRepresentationString(this.undeterminableDecorator.func)
+							+ "` may be tf.function: an assignment binding its name can't be followed to what it binds.");
+		} else if (!this.isHybrid()) { // Eager. Table 1.
 			this.setRefactoring(CONVERT_EAGER_FUNCTION_TO_HYBRID);
 
 			if (this.getHasTensorParameter() != null && this.getHasTensorParameter()) {
@@ -2242,6 +2265,7 @@ public class Function {
 		// so re-computation isn't reachable today, but the reset is cheap and removes a reasoning hazard.
 		this.hybridDecorator = null;
 		this.conditionallyHybrid = false;
+		this.undeterminableDecorator = null;
 		this.hybridizationParameters = null;
 
 		FunctionDefinition functionDefinition = this.getFunctionDefinition();
@@ -2302,7 +2326,9 @@ public class Function {
 					this.addUnresolvedDecorator(decorator, e);
 				}
 
-				if (hybridity != Hybridity.NOT_HYBRID) {
+				if (hybridity == Hybridity.UNDETERMINABLE)
+					this.undeterminableDecorator = decorator;
+				else if (hybridity != Hybridity.NOT_HYBRID) {
 					this.hybridDecorator = decorator;
 					this.conditionallyHybrid = hybridity == Hybridity.CONDITIONALLY_HYBRID;
 				}
@@ -5716,6 +5742,18 @@ public class Function {
 	 */
 	public boolean isConditionallyHybrid() {
 		return this.conditionallyHybrid;
+	}
+
+	/**
+	 * True iff this {@link Function} has a decorator that may be {@code tf.function} through an assignment that can't be followed to what
+	 * it binds (issue 1364). Such a function, when no other decorator makes it hybrid, fails
+	 * {@link PreconditionFailure#HAS_UNDETERMINABLE_DECORATOR}.
+	 *
+	 * @return True iff a decorator's name is bound by an assignment that can't be followed, and by no binding found to be
+	 *         {@code tf.function}.
+	 */
+	public boolean hasUndeterminableDecorator() {
+		return this.undeterminableDecorator != null;
 	}
 
 	public Boolean isRecursive() {

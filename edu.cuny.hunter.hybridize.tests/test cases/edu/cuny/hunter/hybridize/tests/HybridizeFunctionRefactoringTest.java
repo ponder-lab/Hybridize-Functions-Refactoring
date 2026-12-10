@@ -12368,6 +12368,36 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * A function decorated through a name that an assignment binds, where the assignment can't be followed to what it binds, isn't offered
+	 * conversion to hybrid, since the decorator may be {@code tf.function}
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1364). In {@code tf_utils.py}, {@code scale}'s
+	 * {@code jit_function} is {@code functools.partial(tf.function, jit_compile=True)}, which is {@code tf.function}, and {@code shift}'s
+	 * {@code plain_function} is a call's result, which is a plain wrapper. {@code halve}'s {@code late_function} is bound to a name that
+	 * only a write to {@code globals()} binds, so the name's lookup fails. {@code negate}'s {@code f9} is a chain of nine aliases of
+	 * {@code tf.function}, one more than the lookup follows ({@code MAX_ALIAS_DEPTH}). {@code double}'s {@code f8}, a chain of eight, is
+	 * followed to {@code tf.function}, and is hybrid.
+	 */
+	@Test
+	public void testHybridAliasUnfollowable() throws Exception {
+		Set<Function> functions = this.getFunctions();
+
+		for (String identifier : List.of("scale", "shift", "halve", "negate")) {
+			Function function = findFunction(functions, identifier);
+			assertFalse("`" + identifier + "` isn't known to be hybrid.", function.isHybrid());
+			assertTrue("`" + identifier + "`'s decorator may be `tf.function`.", function.hasUndeterminableDecorator());
+			assertEquals("`" + identifier + "` is eager.", CONVERT_EAGER_FUNCTION_TO_HYBRID, function.getRefactoring());
+			assertNotNull("`" + identifier + "` fails with HAS_UNDETERMINABLE_DECORATOR.", function.getStatus()
+					.getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_UNDETERMINABLE_DECORATOR.getCode()));
+			assertNull("`" + identifier + "` passes no precondition.", function.getPassingPrecondition());
+			assertTrue("`" + identifier + "` isn't transformed.", function.getTransformations().isEmpty());
+		}
+
+		Function doubled = findFunction(functions, "double");
+		assertTrue("`double`'s chain of aliases is followed to `tf.function`.", doubled.isHybrid());
+		assertFalse("`double`'s decorator is known.", doubled.hasUndeterminableDecorator());
+	}
+
+	/**
 	 * A function decorated through an alias of {@code tf.function} imported from another module is hybrid
 	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1364). {@code tf_utils.py} binds
 	 * {@code function = tf.function}, {@code scale} is decorated after {@code from tf_utils import function}, and {@code shift} after
