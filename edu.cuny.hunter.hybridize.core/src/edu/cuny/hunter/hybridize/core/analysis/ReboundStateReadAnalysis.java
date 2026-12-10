@@ -30,10 +30,12 @@ import com.ibm.wala.cast.python.loader.PythonLoader.PythonSummaryShellClass;
 import com.ibm.wala.cast.python.ml.types.TensorOrigin;
 import com.ibm.wala.cast.python.ssa.PythonInvokeInstruction;
 import com.ibm.wala.cast.python.types.PythonTypes;
+import com.ibm.wala.cast.python.util.ModuleBindings;
 import com.ibm.wala.cast.tree.CAstSourcePositionMap.Position;
 import com.ibm.wala.classLoader.CallSiteReference;
 import com.ibm.wala.classLoader.IClass;
 import com.ibm.wala.classLoader.IField;
+import com.ibm.wala.classLoader.IMethod;
 import com.ibm.wala.ipa.callgraph.CGNode;
 import com.ibm.wala.ipa.callgraph.CallGraph;
 import com.ibm.wala.ipa.callgraph.propagation.AllocationSiteInNode;
@@ -133,6 +135,12 @@ import edu.cuny.hunter.hybridize.core.wala.ml.PythonModRefWithBuiltinFunctions;
  * of an object it is passed where the engine's summary of it doesn't. The writes that count without this rule need no such assumption about
  * callers.
  * <p>
+ * A write to a field of a module object is part of the module's set-up when the module's own body makes it, binding a name at its top
+ * level, and nothing that may run before it runs the reader: a call the body makes before it, or the body of a module that it, or code it
+ * reaches, may import there (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1365). Python runs a module's body once,
+ * so a constant that a module binds, read through an import of the module, is read live. A write by any other function or module counts. A
+ * read of a variable of the reader's own script is no field read, so a script binding it again between two calls of the reader is missed.
+ * <p>
  * The elements of a list, tuple, dictionary, or set are not read as state: {@code tf.function} passes a container argument's tensors in
  * afresh on each call, and the code building a container writes its elements as fields. A container held in a field is missed with them,
  * though its element reads are stale too once another function rebuilds it. A field holding an object a summary allocated is read as state
@@ -152,6 +160,9 @@ class ReboundStateReadAnalysis {
 
 	/** The field in which the engine's method trampoline holds the function it calls. */
 	private static final String TRAMPOLINE_FUNCTION_FIELD = "$function";
+
+	/** The value number of a module's body that holds the module object (see {@link ModuleBindings#isModuleBinding}). */
+	private static final int MODULE_VALUE = 1;
 
 	private final CallGraph callGraph;
 
@@ -180,6 +191,9 @@ class ReboundStateReadAnalysis {
 
 	/** The tuples that a field of some object holds, over the whole program; computed on first use. */
 	private Set<InstanceKey> heldTuples;
+
+	/** The body of each module, by the module's object; computed on first use (see {@link #getModuleBodies()}). */
+	private Map<InstanceKey, Set<CGNode>> moduleBodies;
 
 	/**
 	 * Creates the analysis.
@@ -305,7 +319,8 @@ class ReboundStateReadAnalysis {
 					if (written instanceof InstanceFieldPointerKey field
 							&& (tensorFieldsRead.contains(field)
 									|| (holderFieldsRead.contains(field) && node.getMethod() instanceof AstMethod))
-							&& !this.setsUp(node, field) && !this.isConstructionWrite(reader, node, field)) {
+							&& !this.setsUp(node, field) && !this.isConstructionWrite(reader, node, field)
+							&& !this.isModuleSetUpWrite(reader, node, field)) {
 						ReboundWrite write = new ReboundWrite(field, node, this.getWritePosition(node, field));
 
 						if (ret.isEmpty() || WITNESS_ORDER.compare(write, ret.get()) < 0)
@@ -705,6 +720,150 @@ class ReboundStateReadAnalysis {
 	}
 
 	/**
+	 * True iff each write {@code writer} makes to {@code field} is part of the set-up of a module: {@code writer} is the body of the module
+	 * whose object holds the field, each of its writes to the field binds a name at the module's top level, and nothing that may run before
+	 * the write runs the function of {@code reader}. Python runs a module's body once, as the module is first imported, so a field set only
+	 * there holds its last binding from the reader's first run on, as a field that its object's construction sets does
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1365).
+	 * <p>
+	 * The engine writes each top-level binding as a field of the module object, which is value number 1 of the module's body and the object
+	 * that another module's import reads ({@link ModuleBindings#isModuleBinding(IMethod, SSAInstruction)}). What may run before a write is
+	 * what the body calls on a path to it, and the body of each module that it, or code that it reaches, may import there: an import runs
+	 * the imported module's body when it is the first, and the engine gives an import no call, only a read of the module object. A module
+	 * imported again doesn't run again, so the writing body isn't followed where it is imported, as it is running. Another body is followed
+	 * wherever it may be imported, though it may have run already or be running, a known over-refusal.
+	 *
+	 * @param reader The function whose reads are decided.
+	 * @param writer A node writing {@code field}.
+	 * @param field The field {@code writer} writes.
+	 * @return True iff every write of {@code field} by {@code writer} binds a name of its own module before any run of the function.
+	 */
+	private boolean isModuleSetUpWrite(Reader reader, CGNode writer, InstanceFieldPointerKey field) {
+		IMethod method = writer.getMethod();
+		IR ir = writer.getIR();
+
+		if (ir == null || !ModuleBindings.isModuleBody(method))
+			return false;
+
+		SSAInstruction[] instructions = ir.getInstructions();
+		boolean any = false;
+
+		for (int index = 0; index < instructions.length; index++) {
+			SSAInstruction instruction = instructions[index];
+
+			if (instruction == null || !this.modRef.getMod(writer, this.heapModel, this.pointerAnalysis, instruction, null).contains(field))
+				continue;
+
+			if (!ModuleBindings.isModuleBinding(method, instruction)
+					|| this.mayRunReader(reader, writer, getReached(ir.getControlFlowGraph(), index, -1, false)))
+				return false;
+
+			any = true;
+		}
+
+		return any;
+	}
+
+	/**
+	 * True iff the function of {@code reader} may run from the given instructions of {@code frame}: one of them calls a node that reaches
+	 * the function, or reads a module object whose body may, or a node so called or a body so imported does the same. A call the IR doesn't
+	 * place counts as lying among the instructions.
+	 *
+	 * @param reader The function whose reads are decided.
+	 * @param frame A node with an IR.
+	 * @param window The indices of instructions of {@code frame}.
+	 * @return True iff the function may run from those instructions.
+	 */
+	private boolean mayRunReader(Reader reader, CGNode frame, BitSet window) {
+		IR ir = frame.getIR();
+		Deque<CGNode> worklist = new ArrayDeque<>();
+
+		for (CGNode callee : Iterator2Iterable.make(this.callGraph.getSuccNodes(frame)))
+			for (CallSiteReference site : Iterator2Iterable.make(this.callGraph.getPossibleSites(frame, callee))) {
+				IntSet indices = ir.getCallInstructionIndices(site);
+
+				if (indices == null || indices.isEmpty() || isAnyIn(indices, window))
+					worklist.add(callee);
+			}
+
+		SSAInstruction[] instructions = ir.getInstructions();
+
+		for (int index = window.nextSetBit(0); index >= 0; index = window.nextSetBit(index + 1))
+			if (index < instructions.length && instructions[index] != null)
+				this.addImportedBodies(frame, instructions[index], worklist);
+
+		// The body running doesn't run again where it's imported.
+		Set<CGNode> seen = new HashSet<>(Set.of(frame));
+
+		while (!worklist.isEmpty()) {
+			CGNode node = worklist.remove();
+
+			if (!seen.add(node))
+				continue;
+
+			if (this.getReaching(reader).contains(node))
+				return true;
+
+			this.callGraph.getSuccNodes(node).forEachRemaining(worklist::add);
+
+			if (node.getIR() != null)
+				for (SSAInstruction instruction : Iterator2Iterable.make(node.getIR().iterateAllInstructions()))
+					this.addImportedBodies(node, instruction, worklist);
+		}
+
+		return false;
+	}
+
+	/**
+	 * True iff one of the given indices is in the given window.
+	 *
+	 * @param indices The indices of instructions.
+	 * @param window The indices of other instructions.
+	 * @return True iff the two share an index.
+	 */
+	private static boolean isAnyIn(IntSet indices, BitSet window) {
+		for (IntIterator iterator = indices.intIterator(); iterator.hasNext();)
+			if (window.get(iterator.next()))
+				return true;
+
+		return false;
+	}
+
+	/**
+	 * Adds the bodies of the modules whose objects {@code instruction} may define: reading a module object is how the engine lowers an
+	 * import, which runs the module's body the first time.
+	 *
+	 * @param node The node of {@code instruction}.
+	 * @param instruction An instruction of {@code node}.
+	 * @param bodies The module bodies, added to.
+	 */
+	private void addImportedBodies(CGNode node, SSAInstruction instruction, Deque<CGNode> bodies) {
+		for (int i = 0; i < instruction.getNumberOfDefs(); i++)
+			for (InstanceKey instanceKey : this.pointerAnalysis
+					.getPointsToSet(this.heapModel.getPointerKeyForLocal(node, instruction.getDef(i))))
+				bodies.addAll(this.getModuleBodies().getOrDefault(instanceKey, Collections.emptySet()));
+	}
+
+	/**
+	 * The body of each module, by the module's object: the object that value number 1 of the body holds, on which the engine writes the
+	 * module's top-level bindings.
+	 *
+	 * @return The nodes of the module bodies, by the objects of their modules.
+	 */
+	private Map<InstanceKey, Set<CGNode>> getModuleBodies() {
+		if (this.moduleBodies == null) {
+			this.moduleBodies = new HashMap<>();
+
+			for (CGNode node : this.callGraph)
+				if (ModuleBindings.isModuleBody(node.getMethod()) && node.getIR() != null)
+					for (InstanceKey module : this.pointerAnalysis.getPointsToSet(this.heapModel.getPointerKeyForLocal(node, MODULE_VALUE)))
+						this.moduleBodies.computeIfAbsent(module, k -> new HashSet<>()).add(node);
+		}
+
+		return this.moduleBodies;
+	}
+
+	/**
 	 * True iff Python may run code of the given object's class that the call graph holds no call of. An operator applied to the object, a
 	 * {@code with} statement entering it, an access to an attribute of it, and a comparison of it each run a special method of its class,
 	 * and a write to a property runs the property's setter. The engine gives none of them a call (https://github.com/wala/ML/issues/399 for
@@ -983,12 +1142,8 @@ class ReboundStateReadAnalysis {
 				for (CallSiteReference site : Iterator2Iterable.make(this.callGraph.getPossibleSites(frame, callee))) {
 					IntSet indices = ir.getCallInstructionIndices(site);
 
-					if (indices == null || indices.isEmpty())
+					if (indices == null || indices.isEmpty() || isAnyIn(indices, window))
 						return false;
-
-					for (IntIterator iterator = indices.intIterator(); iterator.hasNext();)
-						if (window.get(iterator.next()))
-							return false;
 				}
 
 		return true;

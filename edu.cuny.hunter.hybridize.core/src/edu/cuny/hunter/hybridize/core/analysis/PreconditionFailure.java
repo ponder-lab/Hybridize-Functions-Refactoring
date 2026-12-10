@@ -360,6 +360,13 @@ public enum PreconditionFailure {
 	 * the call graph holding every caller: a caller outside it that writes the field again after a read, such as a client of a library,
 	 * leaves a converted function returning the value it was traced with, without an error.
 	 * <p>
+	 * Nor does a write to a field of a module that the module's own body makes, binding a name at its top level, when nothing that may run
+	 * before it runs the reading function: neither a call the body makes nor the body of a module it imports
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1365). Python runs a module's body once, as the module is first
+	 * imported, so a constant that a module binds holds its last binding from the reading function's first run on. A write to the field
+	 * from anywhere else still fails it. A function reading a variable of its own script reads no field, so a script that binds the
+	 * variable again between two calls of the function is missed.
+	 * <p>
 	 * The guide documents this: a trace is keyed on the arguments, so changing a Python global or free variable, a field of {@code self}
 	 * among them, does not retrace, and the value read when the function was traced persists.
 	 *
