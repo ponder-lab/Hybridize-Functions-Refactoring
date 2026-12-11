@@ -2705,6 +2705,36 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * {@link #testReconfigurePreserveCountMismatch()} with its original fixture, whose {@code f} returns {@code t} unchanged when
+	 * {@code training} is {@code False}, which its only call leaves it. Pinned to what Ariadne 0.52.124 gives: the signature is left
+	 * unchanged with the warning that the signatures cannot be compared, and {@code f} fails HAS_NO_PRIMITIVE_PARAMETERS. On Ariadne's
+	 * master (wala/ML 992caae3e), which cuts, per calling context, the arm a guard rules out (https://github.com/wala/ML/issues/1256),
+	 * {@code f} performs no tensor computation in its only context, so the warning isn't reached, and it fails HAS_SUPPLIED_INPUT_SIGNATURE
+	 * instead. The outcome is unchanged: no transformation, and the signature left as supplied. This form, a constant flag at the call, is
+	 * the realistic one under that cutting, so the pin keeps a per-context gap in the #808 comparison visible. TODO: It fails on purpose at
+	 * the Ariadne bump that brings that change, and is then advanced deliberately.
+	 */
+	@Test
+	public void testReconfigurePreserveCountMismatchPerCall() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Set<Function> functions = this.getFunctions();
+		assertEquals(1, functions.size());
+		Function f = functions.iterator().next();
+		assertTrue("Fixture function `f` should be hybrid.", f.isHybrid());
+		assertTrue("A signature of a different parameter count selects no transformation.", f.getTransformations().isEmpty());
+		assertTrue("The supplied signature remains modeled and untouched.",
+				f.getHybridizationParameters().getSuppliedInputSignature().isPresent());
+
+		boolean found = Arrays.stream(f.getStatus().getEntries())
+				.anyMatch(e -> e.isWarning() && e.getMessage().contains("cannot be compared parameter by parameter"));
+		assertTrue("Expected a warning that the signatures cannot be compared.", found);
+
+		assertNull("A count mismatch does not claim that a call violates the signature.",
+				f.getEntryMatchingFailure(SUPPLIED_INPUT_SIGNATURE_DISAGREES_WITH_CALLS));
+	}
+
+	/**
 	 * Keyword variant of {@link #testReconfigurePreserveIncomparableNumpy()} (#808): the NumPy array is passed by keyword.
 	 */
 	@Test
@@ -16390,6 +16420,24 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * {@link #testNumpyOnAmbiguousShapeReturn()} with its original fixture, which calls {@code head_or_tail(x, True)} with a constant flag.
+	 * Pinned to what Ariadne 0.52.124 gives, which keeps both of {@code head_or_tail}'s returns, so they merge to the ambiguous descriptor
+	 * and {@code reduce_merged} hybridizes. On Ariadne's master (wala/ML 992caae3e), which cuts, per calling context, the arm a guard rules
+	 * out (https://github.com/wala/ML/issues/1256), {@code head_or_tail} keeps only its head in that call's context, and
+	 * {@code reduce_merged} is refused with HAS_NUMPY_CALLS_ON_PARAMETERS. This form, a constant flag at the call, is the realistic one
+	 * under that cutting, so the pin keeps a per-context gap in the shape-descriptor analysis visible. TODO: It fails on purpose at the
+	 * Ariadne bump that brings that change, and is then advanced deliberately, per
+	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1372.
+	 */
+	@Test
+	public void testNumpyOnAmbiguousShapeReturnPerCall() throws Exception {
+		Function reduce = getFunction("reduce_merged");
+		assertFalse("`reduce_merged`'s numpy consumes an ambiguously-merged shape, permitted precision-favoringly, and an untracked"
+				+ " nested slice recovered by the extractor seed.", reduce.getHasNumpyCallsOnParameters());
+		assertEquals("`reduce_merged` still hybridizes (P1).", P1, reduce.getPassingPrecondition());
+	}
+
+	/**
 	 * Pins numpy over a shape derived from a tensor whose shape Ariadne cannot resolve (⊤): {@code reduce_top} applies {@code np.prod} to
 	 * the trailing dimension of {@code x}, but {@code x} is fed a {@code tf.constant(np.array(...))} value whose shape is ⊤
 	 * (https://github.com/wala/ML/issues/539). The precondition is precision-favoring on an unprovable shape, so it does not flag the
@@ -17063,6 +17111,23 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * {@link #testShapeValueAcrossBoundaryUnmodeledArgumentPhi()} with its original fixture, which calls {@code pick} from two call sites,
+	 * passing {@code True} at one and {@code False} at the other. Pinned to what Ariadne 0.52.124 gives: {@code reshape_to} is refused with
+	 * PASSES_SHAPE_VALUE_ACROSS_BOUNDARY. On Ariadne's master (wala/ML 992caae3e), which cuts, per calling context, the arm a guard rules
+	 * out (https://github.com/wala/ML/issues/1256), {@code pick} keeps only {@code 2} in the context of the call passing {@code True}, so
+	 * {@code reshape_to} has a primitive parameter and is refused with HAS_PRIMITIVE_PARAMETERS before the shape check runs, and
+	 * {@code pick}, which hybridizes on 0.52.124, is falsely refused with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY. This form, a constant flag at
+	 * each call, is the realistic one under that cutting, so the pin keeps a per-context gap in the #1225 analysis visible. TODO: It fails
+	 * on purpose at the Ariadne bump that brings that change, and is then advanced deliberately, per
+	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374.
+	 */
+	@Test
+	public void testShapeValueAcrossBoundaryUnmodeledArgumentPhiPerCall() throws Exception {
+		Set<Function> functions = this.getFunctions();
+		assertPassesShapeValueAcrossBoundary(functions, "reshape_to");
+	}
+
+	/**
 	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1225: an argument the engine doesn't model is still seen
 	 * when a callee's returns merge it with a constant. {@code count} returns {@code 2} or {@code tf.shape(c)[0]}, whose points-to set is
 	 * empty, so its result's points-to set holds only the constant. The callee's returns are followed, and {@code reshape_to}, which
@@ -17072,6 +17137,23 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	@Test
 	public void testShapeValueAcrossBoundaryUnmodeledArgumentReturn() throws Exception {
 		assertPassesShapeValueAcrossBoundary(this.getFunctions(), "reshape_to");
+	}
+
+	/**
+	 * {@link #testShapeValueAcrossBoundaryUnmodeledArgumentReturn()} with its original fixture, which calls {@code pick} from two call
+	 * sites, passing {@code True} at one and {@code False} at the other. Pinned to what Ariadne 0.52.124 gives: {@code reshape_to} is
+	 * refused with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY. On Ariadne's master (wala/ML 992caae3e), which cuts, per calling context, the arm a
+	 * guard rules out (https://github.com/wala/ML/issues/1256), {@code count} returns only {@code 2} in the context of the call passing
+	 * {@code True}, so {@code reshape_to} has a primitive parameter and is refused with HAS_PRIMITIVE_PARAMETERS before the shape check
+	 * runs, and {@code pick}, which hybridizes on 0.52.124, is falsely refused with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY. This form, a
+	 * constant flag at each call, is the realistic one under that cutting, so the pin keeps a per-context gap in the #1225 analysis
+	 * visible. TODO: It fails on purpose at the Ariadne bump that brings that change, and is then advanced deliberately, per
+	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374.
+	 */
+	@Test
+	public void testShapeValueAcrossBoundaryUnmodeledArgumentReturnPerCall() throws Exception {
+		Set<Function> functions = this.getFunctions();
+		assertPassesShapeValueAcrossBoundary(functions, "reshape_to");
 	}
 
 	/**
