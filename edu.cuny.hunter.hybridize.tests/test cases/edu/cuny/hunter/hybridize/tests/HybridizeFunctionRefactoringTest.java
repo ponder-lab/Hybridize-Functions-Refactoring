@@ -16388,6 +16388,140 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1372 where the emitted signature keeps the read axis
+	 * static: {@code flatten_leading} applies {@code np.prod} to the leading axis of {@code x}, read through {@code get_shape(x)[:1]}, and
+	 * reshapes by it. Every call passes a {@code (3, 4)} tensor, so the inferred signature is {@code [3, 4]} there. On TensorFlow 2.9.3,
+	 * decorated with that signature, it traces and matches eager, so it converts with the signature.
+	 */
+	@Test
+	public void testNumpyOnShapeStaticUnderEmittedSignature() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Function function = getFunction("flatten_leading");
+		assertFalse("`flatten_leading`'s numpy reads only a shape, which is static in every call.",
+				function.getHasNumpyCallsOnParameters());
+		assertEquals("`flatten_leading` hybridizes (P1).", P1, function.getPassingPrecondition());
+		assertNull("`flatten_leading` is not refused for its numpy call.",
+				function.getStatus().getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_NUMPY_CALLS_ON_PARAMETERS.getCode()));
+		assertEquals("`flatten_leading` is emitted with the static signature.",
+				"[tf.TensorSpec(shape=(3, 4), dtype=tf.float32), tf.TensorSpec(shape=(4, 5), dtype=tf.float32)]",
+				function.getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
+	}
+
+	/**
+	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1372 where the signature that would leave the read axis
+	 * {@code None} is withheld: {@code flatten_leading} applies {@code np.prod} to the leading axis of {@code x}, read through
+	 * {@code get_shape(x)[:1]}, and reshapes by it, and is called with leading extents 3 and 5, so the inferred signature is
+	 * {@code [None, 4]} there. On TensorFlow 2.9.3, decorated with that signature, {@code np.prod} of {@code [None]} is {@code None} and
+	 * the reshape raises a {@code TypeError} in user code at trace time, while the bare decorator traces each call with its own shape and
+	 * matches eager. The statically-read-axis check (issue 811) withholds the signature, so the function converts with the bare decorator.
+	 */
+	@Test
+	public void testNumpyOnShapeUnderWithheldSignature() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Function function = getFunction("flatten_leading");
+		assertTrue("`flatten_leading`'s signature leaves the axis it reads statically unresolved.",
+				function.getHasUnresolvedStaticallyReadAxes());
+		assertEquals("`flatten_leading`'s signature is withheld.", Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES),
+				function.getInferredInputSignatureAbsenceReason());
+		assertEquals("`flatten_leading` hybridizes bare (P1).", P1, function.getPassingPrecondition());
+	}
+
+	/**
+	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1372 where an emitted signature leaves an axis {@code None}
+	 * that NumPy does not read: {@code flatten_trailing} applies {@code np.prod} to the trailing axis of {@code x}, read through
+	 * {@code tail_dims(x)}, which returns {@code get_shape(tensor)[-1:]}, and is called with leading extents 3 and 5, so the inferred
+	 * signature is {@code [None, 4]} there. The read is attributed to {@code x} across the call's return, so only the trailing axis, which
+	 * the signature fixes, is required. On TensorFlow 2.9.3, decorated with that signature, it traces once and matches eager for both
+	 * calls, so it converts with the signature.
+	 */
+	@Test
+	public void testNumpyOnStaticAxisThroughCalleeUnderEmittedSignature() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Function function = getFunction("flatten_trailing");
+		assertFalse("`flatten_trailing`'s numpy reads only a shape, which is static in every call.",
+				function.getHasNumpyCallsOnParameters());
+		assertEquals("`flatten_trailing` hybridizes (P1).", P1, function.getPassingPrecondition());
+		assertEquals("`flatten_trailing` is emitted with a signature leaving the unread axis `None`.",
+				"[tf.TensorSpec(shape=(None, 4), dtype=tf.float32), tf.TensorSpec(shape=(4, 5), dtype=tf.float32)]",
+				function.getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
+	}
+
+	/**
+	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1372 where NumPy reads the shape of a tensor the body
+	 * computes, under an emitted signature with a {@code None} axis. Both functions reshape {@code x} to {@code y}, apply {@code np.prod}
+	 * to an axis of {@code y} read through {@code get_shape}, and are called with leading extents 3 and 5, so the inferred signature is
+	 * {@code [None, 4]} there. The statically-read-axis check does not attribute a read of {@code y} to {@code x}, so the signature is
+	 * emitted. A read whose source is no parameter can't be attributed to an axis of the signature, so only a fully static signature keeps
+	 * it static, and both are refused. On TensorFlow 2.9.3, decorated with that signature, {@code flatten_reshaped}, which reads the
+	 * leading axis, raises a {@code TypeError} in user code at trace time, and {@code flatten_reshaped_tail}, which reads the trailing one,
+	 * runs and matches eager: its refusal is a conservative loss.
+	 */
+	@Test
+	public void testNumpyOnComputedShapeUnderEmittedSignature() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Set<Function> functions = this.getFunctions();
+
+		for (String name : new String[] { "flatten_reshaped", "flatten_reshaped_tail" }) {
+			Function function = findFunction(functions, name);
+			assertFalse("`" + name + "`'s numpy reads only a shape, which is static in every call.",
+					function.getHasNumpyCallsOnParameters());
+			assertEquals("`" + name + "`'s signature leaves the leading axis `None`.",
+					"[tf.TensorSpec(shape=(None, 4), dtype=tf.float32), tf.TensorSpec(shape=(4, 5), dtype=tf.float32)]",
+					function.getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
+			assertNull("`" + name + "` does not convert.", function.getPassingPrecondition());
+			assertNotNull("`" + name + "` fails with HAS_NUMPY_CALLS_ON_PARAMETERS.", function.getStatus()
+					.getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_NUMPY_CALLS_ON_PARAMETERS.getCode()));
+		}
+	}
+
+	/**
+	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1372 for a read in a function that a decorated function
+	 * calls: the shape NumPy reads is the one at trace time under what is emitted for every decorated function on the path. {@code outer}
+	 * calls {@code inner}, which reshapes {@code x} to {@code y} and applies {@code np.prod} to {@code y}'s leading axis, and {@code outer}
+	 * is called with leading extents 3 and 5, so the inferred signature of each is {@code [None, 4]}, and each is emitted, as for
+	 * {@link #testNumpyOnComputedShapeUnderEmittedSignature()}. {@code outer}'s walk reaches {@code inner}'s read, which can't be
+	 * attributed to an axis of {@code outer}'s signature, so {@code outer} is refused. {@code inner} is refused for its own signature on
+	 * the same account. On TensorFlow 2.9.3, {@code outer} decorated with that signature raises a {@code TypeError} in user code at trace
+	 * time, whether {@code inner} is eager or decorated bare, and so does {@code inner} decorated with it under an eager {@code outer}.
+	 * {@code inner} decorated bare under an eager {@code outer} runs and matches eager, as does a bare decorator on both.
+	 */
+	@Test
+	public void testNumpyOnShapeReadInCalleeOfDecoratedCaller() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Set<Function> functions = this.getFunctions();
+
+		for (String name : new String[] { "outer", "inner" }) {
+			Function function = findFunction(functions, name);
+			assertEquals("`" + name + "`'s signature leaves the leading axis `None`.",
+					"[tf.TensorSpec(shape=(None, 4), dtype=tf.float32), tf.TensorSpec(shape=(4, 5), dtype=tf.float32)]",
+					function.getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
+			assertNull("`" + name + "` does not convert.", function.getPassingPrecondition());
+			assertNotNull("`" + name + "` fails with HAS_NUMPY_CALLS_ON_PARAMETERS.", function.getStatus()
+					.getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_NUMPY_CALLS_ON_PARAMETERS.getCode()));
+		}
+	}
+
+	/**
+	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1372 where no signature is emitted: the fixture of
+	 * {@link #testNumpyOnShapeStaticUnderEmittedSignature()}, analyzed with input-signature inference off. The bare decorator traces each
+	 * call with its own shape and doesn't relax it, so a read static in every call stays static. On TensorFlow 2.9.3, the bare decorator
+	 * runs the {@code (3, 4)} call and matches eager, so the function converts.
+	 */
+	@Test
+	public void testNumpyOnShapeWithoutEmittedSignature() throws Exception {
+		Function function = getFunction("flatten_leading");
+		assertFalse("`flatten_leading`'s numpy reads only a shape, which is static in every call.",
+				function.getHasNumpyCallsOnParameters());
+		assertEquals("`flatten_leading` hybridizes bare (P1).", P1, function.getPassingPrecondition());
+		assertFalse("No signature is emitted.", function.getInferredInputSignature().isPresent());
+	}
+
+	/**
 	 * Pins numpy over a shape derived from a tensor whose shape Ariadne cannot resolve (⊤): {@code reduce_top} applies {@code np.prod} to
 	 * the trailing dimension of {@code x}, but {@code x} is fed a {@code tf.constant(np.array(...))} value whose shape is ⊤
 	 * (https://github.com/wala/ML/issues/539). The precondition is precision-favoring on an unprovable shape, so it does not flag the
