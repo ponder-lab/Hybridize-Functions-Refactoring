@@ -2451,6 +2451,8 @@ public class Function {
 		if (!this.getInferInputSignatures() || this.getParameters().stream().allMatch(p -> p.isSelf() || p.hasDefault()))
 			return false;
 
+		// Run for its INFOs and blocking reasons, so that a declining parameter says why. The result is memoized, so the later reads of
+		// the signature on the add path reuse it rather than infer again.
 		this.inferInputSignature();
 		return this.isReconfigurationOtherwiseViable();
 	}
@@ -6761,6 +6763,8 @@ public class Function {
 								"Parameter `" + param.getName() + "` of `" + this + "` receives Python scalars that TensorFlow converts to "
 										+ dtype + ", and the function is exported as a SavedModel signature, so it is specified as a "
 										+ "scalar of that dtype.");
+						// The rank is the engine's too: `SCALAR` means the value converts to a rank-0 tensor of its dtype
+						// (wala/ML#1459).
 						specByParameter.put(param, new InputSignature.Single(new TensorType(dtype, List.of())));
 						continue;
 					}
