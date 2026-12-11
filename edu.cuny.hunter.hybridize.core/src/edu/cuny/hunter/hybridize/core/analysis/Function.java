@@ -128,6 +128,9 @@ import com.ibm.wala.cast.python.ml.analysis.AppliedDTypeCoercion;
 import com.ibm.wala.cast.python.ml.analysis.AppliedDTypeCoercion.Resolution;
 import com.ibm.wala.cast.python.ml.analysis.TensorTypeAnalysis;
 import com.ibm.wala.cast.python.ml.client.CallTargets;
+import com.ibm.wala.cast.python.ml.client.PythonScalarDTypes;
+import com.ibm.wala.cast.python.ml.client.PythonScalarDTypes.Kind;
+import com.ibm.wala.cast.python.ml.client.PythonScalarDTypes.ScalarDType;
 import com.ibm.wala.cast.python.ml.types.TensorFlowTypes.DType;
 import com.ibm.wala.cast.python.ml.types.TensorOrigin;
 import com.ibm.wala.cast.python.ml.types.TensorType;
@@ -1249,6 +1252,12 @@ public class Function {
 	private Boolean savedModelSignature;
 
 	/**
+	 * What each positional, non-{@code self} parameter receives as a Python scalar, joined over this function's nodes, computed by
+	 * {@link #computeScalarDTypes} for a function exported as a SavedModel signature (issue 1352). Empty until computed.
+	 */
+	private Map<Parameter, ScalarDType> scalarDTypes = Map.of();
+
+	/**
 	 * Whether this function's enclosing class transitively extends the Keras {@code Layer} or {@code Model} class as the engine models it,
 	 * computed by {@link #computeExtendsKerasCallableClass(CallGraph)} (issue 1099). False until computed, when not a method, and when the
 	 * walk finds no such class.
@@ -2355,7 +2364,9 @@ public class Function {
 	 * <p>
 	 * A function exported as a SavedModel serving signature ({@link #getSavedModelSignature()}) without a supplied {@code input_signature}
 	 * is kept hybrid with {@link PreconditionFailure#IS_SAVED_MODEL_SIGNATURE}, since TensorFlow builds a signature only from a
-	 * {@code tf.function} (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352).
+	 * {@code tf.function} (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352). Under
+	 * {@link PreconditionSuccess#P2}, such a function whose inferred input signature can be added to its decorator
+	 * ({@link #addsSavedModelSignature()}) is reconfigured instead, with {@link PreconditionSuccess#P4}.
 	 * <p>
 	 * A function a caller passes a set ({@link #checkSetArguments}) is left hybrid as well, with no failure, since each such call raises
 	 * and removing the decorator would make it run instead; its {@link Information#SET_ARGUMENT} warning says why
@@ -2377,14 +2388,21 @@ public class Function {
 							+ "or an optimizer's get_gradients; eagerly, it raises or returns None gradients.");
 		else if (this.getHybridizationParameters().hasInputSignatureParam())
 			this.addFailure(PreconditionFailure.HAS_SUPPLIED_INPUT_SIGNATURE, getSuppliedInputSignatureMessage(precondition));
-		else if (TRUE.equals(this.getSavedModelSignature()))
-			// Exported as a serving signature, which TensorFlow builds only from a tf.function, so with the decorator removed the export
-			// raises whatever the callers pass (issue 1352). A safety failure, so it holds whichever rule would have de-hybridized the
-			// function.
-			this.addFailure(PreconditionFailure.IS_SAVED_MODEL_SIGNATURE,
-					"Can't de-hybridize a function exported as a SavedModel signature; TensorFlow builds a signature only from a "
-							+ "tf.function, so the export would raise.");
-		else if (TRUE.equals(this.hasSetArguments))
+		else if (TRUE.equals(this.getSavedModelSignature())) {
+			// With no tensor parameter, the function is still a candidate for an inferred signature, since its parameters receiving
+			// Python scalars may be specified as scalar tensors (issue 1352). Only P2 is admitted: under P3 and P6 a parameter is
+			// tensor-typed, and a tensor parameter's specification is not what the issue changes.
+			if (precondition == P2 && this.addsSavedModelSignature()) {
+				this.addTransformation(RECONFIGURE);
+				this.setPassingPrecondition(P4);
+			} else
+				// Exported as a serving signature, which TensorFlow builds only from a tf.function, so with the decorator removed the
+				// export raises whatever the callers pass (issue 1352). A safety failure, so it holds whichever rule would have
+				// de-hybridized the function.
+				this.addFailure(PreconditionFailure.IS_SAVED_MODEL_SIGNATURE,
+						"Can't de-hybridize a function exported as a SavedModel signature; TensorFlow builds a signature only from a "
+								+ "tf.function, so the export would raise.");
+		} else if (TRUE.equals(this.hasSetArguments))
 			// A caller passes a set, so each such call raises; removing the decorator would make it run instead, which no refactoring may
 			// do. The function is left hybrid, and the SET_ARGUMENT warning says why (issue 1184).
 			LOG.info(this + " is passed a set, so it is not de-hybridized by " + precondition + ".");
@@ -2417,6 +2435,24 @@ public class Function {
 	private boolean isReconfigurationOtherwiseViable() {
 		return this.getInferInputSignatures() && !this.isBoundCustomGradientMethod() && !TRUE.equals(this.getReplicaInvoked())
 				&& FALSE.equals(this.getHasPythonSideEffects()) && FALSE.equals(this.isRecursive()) && this.canEmitInferredInputSignature();
+	}
+
+	/**
+	 * Whether this function, exported as a SavedModel signature with no tensor parameter, has an input signature to add to its decorator
+	 * (issue 1352): input-signature inference is on, the function has a required parameter, and the gates of the add path
+	 * ({@link PreconditionSuccess#P4}) hold ({@link #isReconfigurationOtherwiseViable()}). Inference runs whenever the first two do, so a
+	 * parameter for which no specification is derived reports why, even when another gate declines. A scalar specification leaves no
+	 * dimension for the body to read statically.
+	 *
+	 * @return True iff the inferred signature is added to this function's decorator.
+	 */
+	private boolean addsSavedModelSignature() {
+		// A function whose parameters are all omittable or `self` has nothing to specify, and inference rejects it.
+		if (!this.getInferInputSignatures() || this.getParameters().stream().allMatch(p -> p.isSelf() || p.hasDefault()))
+			return false;
+
+		this.inferInputSignature();
+		return this.isReconfigurationOtherwiseViable();
 	}
 
 	/**
@@ -3014,6 +3050,78 @@ public class Function {
 	 */
 	public Boolean getSavedModelSignature() {
 		return this.savedModelSignature;
+	}
+
+	/**
+	 * Computes what each positional, non-{@code self} parameter receives as a Python scalar (issue 1352): the engine's reading in each of
+	 * this function's nodes ({@link PythonScalarDTypes#ofValue}), joined over the nodes by {@link #joinScalarDTypes}. Read only for a
+	 * function exported as a SavedModel signature, whose parameters receiving Python scalars may then be specified as scalar tensors.
+	 *
+	 * @param callGraph The call graph.
+	 * @param builder The builder, whose pointer analysis is complete.
+	 * @see <a href="https://github.com/wala/ML/issues/1459">wala/ML#1459</a>
+	 */
+	public void computeScalarDTypes(CallGraph callGraph, PythonSSAPropagationCallGraphBuilder builder) {
+		Set<CGNode> nodes;
+
+		try {
+			nodes = this.getNodes(callGraph);
+		} catch (CoreException e) {
+			LOG.warn("Can't determine what the parameters of " + this + " receive as Python scalars.", e);
+			return;
+		}
+
+		Map<Parameter, ScalarDType> ret = new HashMap<>();
+
+		for (Parameter param : this.getParameters()) {
+			if (param.isSelf() || param.isKeywordOnly())
+				continue;
+
+			// The first parameter of a node is the function object itself, so declaration index i is parameter i + 1.
+			int position = param.getIndex() + 1;
+			List<ScalarDType> readings = new ArrayList<>();
+
+			for (CGNode node : nodes) {
+				IR ir = node.getIR();
+				readings.add(ir == null || position >= ir.getNumberOfParameters() ? ScalarDType.UNKNOWN
+						: PythonScalarDTypes.ofValue(builder, node, ir.getParameter(position)));
+			}
+
+			ScalarDType joined = joinScalarDTypes(readings);
+			LOG.info("Parameter " + param.getName() + " of " + this + " receives, as a Python scalar: " + joined + ".");
+			ret.put(param, joined);
+		}
+
+		this.scalarDTypes = ret;
+	}
+
+	/**
+	 * Joins the engine's readings of a parameter in each of a function's nodes (issue 1352). Readings that are all {@link Kind#SCALAR} of
+	 * one dtype join to that dtype. Otherwise, the join is the first of {@link Kind#UNKNOWN}, {@link Kind#NOT_SCALAR} and
+	 * {@link Kind#INT_OF_UNKNOWN_VALUE} that some reading is, in that order, as the engine joins the members of one points-to set, and
+	 * {@link Kind#MIXED} with every reading's dtypes when the readings are Python scalars of several dtypes. No readings join to
+	 * {@link Kind#UNKNOWN}.
+	 *
+	 * @param readings The readings, one per node.
+	 * @return The join.
+	 */
+	private static ScalarDType joinScalarDTypes(Collection<ScalarDType> readings) {
+		if (readings.isEmpty())
+			return ScalarDType.UNKNOWN;
+
+		Set<Kind> kinds = EnumSet.noneOf(Kind.class);
+		Set<DType> dtypes = EnumSet.noneOf(DType.class);
+
+		for (ScalarDType reading : readings) {
+			kinds.add(reading.kind());
+			dtypes.addAll(reading.dtypes());
+		}
+
+		for (Kind kind : List.of(Kind.UNKNOWN, Kind.NOT_SCALAR, Kind.INT_OF_UNKNOWN_VALUE))
+			if (kinds.contains(kind))
+				return new ScalarDType(kind, Set.of());
+
+		return new ScalarDType(dtypes.size() == 1 ? Kind.SCALAR : Kind.MIXED, Set.copyOf(dtypes));
 	}
 
 	/**
@@ -6389,7 +6497,9 @@ public class Function {
 	 * <li>Truly non-tensor ({@code isTensor() != TRUE}): drop the signature and emit a per-parameter INFO suggesting the source-side
 	 * recovery (annotate as {@code tf.Tensor} and wrap call sites with {@code tf.constant(...)}). The tool does not synthesize a
 	 * {@link TensorType} for the parameter because wrapping a Python primitive as a tensor changes AutoGraph's rewrite of Python control
-	 * flow over the parameter.
+	 * flow over the parameter. The exception is a required parameter of a function exported as a SavedModel signature, whose export traces
+	 * it under a signature anyway: one receiving Python scalars that TensorFlow converts to one dtype is specified as a scalar of that
+	 * dtype, and any other blocks with the reason {@link #scalarAbsenceReason} gives (issue 1352).
 	 * <li>Tensor-classified by type hint or container detection but no conforming Phase 2 entry
 	 * ({@code isTensor() && getConformingTensorTypes().isEmpty()}, which a parameter whose every observed type came from an
 	 * expected-failure call site also reaches): the two ways to land here now diverge (#781). A container
@@ -6634,6 +6744,33 @@ public class Function {
 									+ "input-signature inference.");
 					addBlockingReason(blocking, param, AbsenceReason.NON_TENSOR_PARAMETER);
 					// Not reached, as for the non-tensor case below.
+					continue;
+				}
+
+				// Required and non-tensor, in a function exported as a SavedModel signature (issue 1352). The export already traces the
+				// function under a signature, so its body runs on tensors there whatever the callers pass, and AutoGraph rewrites its
+				// Python control flow over them regardless: the #508 concern below doesn't apply. A parameter receiving Python scalars
+				// that TensorFlow converts to one dtype, as the engine reads it in every node, is specified as a scalar of that dtype. What
+				// a parameter receives as a Python scalar is computed only for such a function.
+				ScalarDType scalar = this.scalarDTypes.get(param);
+
+				if (scalar != null) {
+					if (scalar.kind() == Kind.SCALAR) {
+						DType dtype = scalar.dtypes().iterator().next();
+						this.addInfo(INPUT_SIGNATURE_INFERENCE,
+								"Parameter `" + param.getName() + "` of `" + this + "` receives Python scalars that TensorFlow converts to "
+										+ dtype + ", and the function is exported as a SavedModel signature, so it is specified as a "
+										+ "scalar of that dtype.");
+						specByParameter.put(param, new InputSignature.Single(new TensorType(dtype, List.of())));
+						continue;
+					}
+
+					AbsenceReason reason = scalarAbsenceReason(scalar.kind());
+					this.addInfo(INPUT_SIGNATURE_INFERENCE, "Parameter `" + param.getName() + "` of `" + this
+							+ "` is not classified as tensor-typed, and no scalar specification is derived for it although the function "
+							+ "is exported as a SavedModel signature: it " + scalarAbsenceDetail(scalar) + ".");
+					addBlockingReason(blocking, param, reason);
+					// Not reached: the specification above was the only one a non-tensor parameter may have.
 					continue;
 				}
 
@@ -6917,6 +7054,42 @@ public class Function {
 		this.deletedDefaultParameters = List.copyOf(deletedDefaults);
 
 		return new InferenceResult.Inferred(new InputSignature(new ArrayList<>(specByParameter.values())));
+	}
+
+	/**
+	 * The reason a parameter of a function exported as a SavedModel signature gets no scalar specification (issue 1352), by what it
+	 * receives as a Python scalar: Python scalars converting to several dtypes conflict, as tensors of several dtypes do; an {@code int} of
+	 * unknown value converts to a dtype the analysis can't determine, {@code int32} or {@code int64}; and a value that isn't a Python
+	 * scalar, or that the analysis can't tell is one, has no specification, as for any non-tensor parameter.
+	 *
+	 * @param kind What the parameter receives, other than {@link Kind#SCALAR}.
+	 * @return The reason.
+	 */
+	private static AbsenceReason scalarAbsenceReason(Kind kind) {
+		return switch (kind) {
+		case MIXED -> AbsenceReason.HETEROGENEOUS_DTYPE;
+		case INT_OF_UNKNOWN_VALUE -> AbsenceReason.UNKNOWN_DTYPE;
+		case NOT_SCALAR, UNKNOWN -> AbsenceReason.NON_TENSOR_PARAMETER;
+		case SCALAR -> throw new IllegalArgumentException("A Python scalar of one dtype has a specification.");
+		};
+	}
+
+	/**
+	 * Says why a parameter receiving the given value gets no scalar specification (issue 1352), for its INFO.
+	 *
+	 * @param scalar What the parameter receives, other than {@link Kind#SCALAR}.
+	 * @return The clause, beginning with a verb.
+	 */
+	private static String scalarAbsenceDetail(ScalarDType scalar) {
+		return switch (scalar.kind()) {
+		case MIXED -> "receives Python scalars that TensorFlow converts to different dtypes, " + new TreeSet<>(scalar.dtypes())
+				+ ", which no one specification admits";
+		case INT_OF_UNKNOWN_VALUE -> "receives a Python int whose value is unknown, which TensorFlow converts to int32 or to int64 by its "
+				+ "value";
+		case NOT_SCALAR -> "receives a value that is not a Python int, float or bool, such as a string or an object";
+		case UNKNOWN -> "receives a value the analysis can't tell is a Python scalar";
+		case SCALAR -> throw new IllegalArgumentException("A Python scalar of one dtype has a specification.");
+		};
 	}
 
 	/**
