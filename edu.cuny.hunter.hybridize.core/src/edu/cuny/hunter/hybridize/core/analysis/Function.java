@@ -2093,9 +2093,7 @@ public class Function {
 						// The reconfiguration gates minus the axis check, so the blocked case below can tell "the axis was the sole
 						// blocker" (code 18 reports alone) from "reconfiguration was never otherwise viable" (the pre-inference
 						// terminal applies); see issue 865.
-						boolean reconfigureOtherwiseViable = !boundCustomGradient && !replicaInvoked && this.getInferInputSignatures()
-								&& this.getHasPythonSideEffects() != null && !this.getHasPythonSideEffects() && this.isRecursive() != null
-								&& !this.isRecursive() && this.canEmitInferredInputSignature();
+						boolean reconfigureOtherwiseViable = this.isReconfigurationOtherwiseViable();
 
 						boolean canReconfigure = reconfigureOtherwiseViable && !unresolvedStaticallyReadAxes;
 
@@ -2406,6 +2404,19 @@ public class Function {
 			this.addTransformation(CONVERT_TO_EAGER);
 			this.setPassingPrecondition(precondition);
 		}
+	}
+
+	/**
+	 * Whether this hybrid function's decorator may be given an inferred input signature, but for a tensor dimension its body reads
+	 * statically: input-signature inference is on, the function has no Python side-effects, is not recursive, is not a bound
+	 * {@code tf.custom_gradient} method (issue 1000) and is not invoked through a distribution strategy (issue 928), and its inferred
+	 * signature can be written ({@link #canEmitInferredInputSignature()}).
+	 *
+	 * @return True iff the reconfiguration is viable but for a statically read dimension.
+	 */
+	private boolean isReconfigurationOtherwiseViable() {
+		return this.getInferInputSignatures() && !this.isBoundCustomGradientMethod() && !TRUE.equals(this.getReplicaInvoked())
+				&& FALSE.equals(this.getHasPythonSideEffects()) && FALSE.equals(this.isRecursive()) && this.canEmitInferredInputSignature();
 	}
 
 	/**
