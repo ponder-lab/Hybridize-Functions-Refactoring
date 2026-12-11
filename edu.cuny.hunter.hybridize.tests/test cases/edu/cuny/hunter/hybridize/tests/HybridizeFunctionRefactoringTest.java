@@ -1,7 +1,9 @@
 package edu.cuny.hunter.hybridize.tests;
 
+import static com.ibm.wala.cast.python.ml.types.TensorFlowTypes.DType.BOOL;
 import static com.ibm.wala.cast.python.ml.types.TensorFlowTypes.DType.FLOAT32;
 import static com.ibm.wala.cast.python.ml.types.TensorFlowTypes.DType.INT32;
+import static com.ibm.wala.cast.python.ml.types.TensorFlowTypes.DType.INT64;
 import static com.ibm.wala.cast.python.ml.types.TensorFlowTypes.DType.STRING;
 import static edu.cuny.hunter.hybridize.core.analysis.Function.PLUGIN_ID;
 import static edu.cuny.hunter.hybridize.core.analysis.Information.INPUT_SIGNATURE_INFERENCE;
@@ -19582,6 +19584,9 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 			assertNotNull("`" + identifier + "` fails with IS_SAVED_MODEL_SIGNATURE.",
 					function.getStatus().getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.IS_SAVED_MODEL_SIGNATURE.getCode()));
 			assertFalse("`" + identifier + "` is not de-hybridized.", function.getTransformations().contains(CONVERT_TO_EAGER));
+			// With inference off, no scalar specification is attempted.
+			assertTrue("Inference is not attempted for `" + identifier + "`.", function.getBlockingParameterReasons().isEmpty()
+					&& function.getInferredInputSignatureAbsenceReason().isEmpty() && function.getInferredInputSignature().isEmpty());
 		}
 	}
 
@@ -19600,6 +19605,217 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertEquals("`CustomModule.control_flow` de-hybridizes (P2).", P2, function.getPassingPrecondition());
 		assertEquals("`CustomModule.control_flow` is de-hybridized.", Collections.singleton(CONVERT_TO_EAGER),
 				function.getTransformations());
+	}
+
+	/**
+	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: a hybrid method exported as a SavedModel signature,
+	 * whose callers pass only Python integers, is a candidate for an inferred input signature. {@code CustomModule.control_flow} reduces
+	 * tensorflow/tfjs's {@code _create_saved_model_v2_with_control_flow_v2} with its developer's signature,
+	 * {@code [tf.TensorSpec([], tf.int32)] * 3}, removed. Each parameter receives Python ints that the engine says convert to
+	 * {@code int32}, so the inferred signature is the developer's, and it is added to the decorator, which keeps the method hybrid.
+	 */
+	@Test
+	public void testSavedModelSignatureScalarSpecs() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Function function = this.getFunction("CustomModule.control_flow");
+		TensorType int32Scalar = new TensorType(INT32, List.of());
+		helperAssertSavedModelSignatureScalarSpecs(function, List.of(int32Scalar, int32Scalar, int32Scalar));
+
+		// The source-write adds the signature to the decorator.
+		IDocument doc = function.getContainingDocument();
+		List<TextEdit> edits = new ArrayList<>(function.transform());
+		edits.sort(Comparator.comparingInt(TextEdit::getOffset).reversed());
+
+		for (TextEdit edit : edits)
+			edit.apply(doc);
+
+		assertEqualLines(this.getFileContents(this.getOutputTestFileName("A")), doc.get());
+	}
+
+	/**
+	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: a hybrid method exported as a SavedModel signature
+	 * whose callers pass only a Python float, which the engine says converts to {@code float32}, gets a {@code float32} scalar
+	 * specification.
+	 */
+	@Test
+	public void testSavedModelSignatureScalarSpecFloat() throws Exception {
+		this.setInferInputSignatures(true);
+		helperAssertSavedModelSignatureScalarSpecs(this.getFunction("ScaleModule.scale"), List.of(new TensorType(FLOAT32, List.of())));
+	}
+
+	/**
+	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: a hybrid method exported as a SavedModel signature
+	 * whose callers pass only a Python bool, which the engine says converts to {@code bool}, gets a {@code bool} scalar specification.
+	 */
+	@Test
+	public void testSavedModelSignatureScalarSpecBool() throws Exception {
+		this.setInferInputSignatures(true);
+		helperAssertSavedModelSignatureScalarSpecs(this.getFunction("NegateModule.negate"), List.of(new TensorType(BOOL, List.of())));
+	}
+
+	/**
+	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: a hybrid method exported as a SavedModel signature
+	 * whose callers pass only {@code 2**31}, a Python int too large for {@code int32}, which the engine says converts to {@code int64},
+	 * gets an {@code int64} scalar specification.
+	 */
+	@Test
+	public void testSavedModelSignatureScalarSpecBigInt() throws Exception {
+		this.setInferInputSignatures(true);
+		helperAssertSavedModelSignatureScalarSpecs(this.getFunction("IncrementModule.increment"),
+				List.of(new TensorType(INT64, List.of())));
+	}
+
+	/**
+	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: a hybrid method exported as a SavedModel signature,
+	 * called with a Python int at one call and a bool at another, which convert to different dtypes, gets no specification, and is kept
+	 * hybrid with {@link PreconditionFailure#IS_SAVED_MODEL_SIGNATURE}.
+	 */
+	@Test
+	public void testSavedModelSignatureScalarSpecMixed() throws Exception {
+		this.setInferInputSignatures(true);
+		helperAssertSavedModelSignatureNoScalarSpec(this.getFunction("IdentityModule.identity"), "x",
+				InferenceResult.AbsenceReason.HETEROGENEOUS_DTYPE);
+	}
+
+	/**
+	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: a hybrid method exported as a SavedModel signature,
+	 * called with the length of a list a loop grows, a Python int whose value is unknown and so converts to {@code int32} or to
+	 * {@code int64}, gets no specification, and is kept hybrid with {@link PreconditionFailure#IS_SAVED_MODEL_SIGNATURE}.
+	 */
+	@Test
+	public void testSavedModelSignatureScalarSpecCountedInt() throws Exception {
+		this.setInferInputSignatures(true);
+		helperAssertSavedModelSignatureNoScalarSpec(this.getFunction("IncrementModule.increment"), "x",
+				InferenceResult.AbsenceReason.UNKNOWN_DTYPE);
+	}
+
+	/**
+	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: a hybrid method exported as a SavedModel signature,
+	 * called with a Python int whose value is unknown at one call and a float at another, gets no specification, and is kept hybrid with
+	 * {@link PreconditionFailure#IS_SAVED_MODEL_SIGNATURE}. The reason is the dtypes' disagreement: the float's {@code float32} is not lost
+	 * beside the int's unknown value.
+	 */
+	@Test
+	public void testSavedModelSignatureScalarSpecCountedIntAndFloat() throws Exception {
+		this.setInferInputSignatures(true);
+		helperAssertSavedModelSignatureNoScalarSpec(this.getFunction("IncrementModule.increment"), "x",
+				InferenceResult.AbsenceReason.HETEROGENEOUS_DTYPE);
+	}
+
+	/**
+	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: a hybrid method exported as a SavedModel signature,
+	 * called with a Python string, which is no Python scalar the engine gives a dtype, gets no specification, and is kept hybrid with
+	 * {@link PreconditionFailure#IS_SAVED_MODEL_SIGNATURE}.
+	 */
+	@Test
+	public void testSavedModelSignatureScalarSpecString() throws Exception {
+		this.setInferInputSignatures(true);
+		helperAssertSavedModelSignatureNoScalarSpec(this.getFunction("LengthModule.length"), "text",
+				InferenceResult.AbsenceReason.NON_TENSOR_PARAMETER);
+	}
+
+	/**
+	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: a hybrid method exported as a SavedModel signature,
+	 * called with a tensor at one call and a Python int at another, gets no scalar specification, since its parameter is tensor-typed and
+	 * only a function with no tensor parameter is admitted. It is kept hybrid with {@link PreconditionFailure#IS_SAVED_MODEL_SIGNATURE},
+	 * and inference is not attempted.
+	 */
+	@Test
+	public void testSavedModelSignatureScalarSpecTensorAndScalar() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Function function = this.getFunction("IncrementModule.increment");
+		assertTrue("`IncrementModule.increment` is hybrid.", function.isHybrid());
+		assertEquals("`IncrementModule.increment` has a tensor parameter.", TRUE, function.getHasTensorParameter());
+		assertEquals("`IncrementModule.increment` is exported as a SavedModel signature.", TRUE, function.getSavedModelSignature());
+		assertNull("`IncrementModule.increment` passes no precondition.", function.getPassingPrecondition());
+		assertTrue("`IncrementModule.increment` is not transformed.", function.getTransformations().isEmpty());
+		assertNotNull("`IncrementModule.increment` fails with IS_SAVED_MODEL_SIGNATURE.",
+				function.getEntryMatchingFailure(PreconditionFailure.IS_SAVED_MODEL_SIGNATURE));
+		assertFalse("`IncrementModule.increment` has no inferred signature.", function.getInferredInputSignature().isPresent());
+	}
+
+	/**
+	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: a hybrid method exported as a SavedModel signature
+	 * that takes only its receiver has no parameter to specify, so inference is not attempted, and it is kept hybrid with
+	 * {@link PreconditionFailure#IS_SAVED_MODEL_SIGNATURE}.
+	 */
+	@Test
+	public void testSavedModelSignatureScalarSpecNoArguments() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Function function = this.getFunction("ConstantModule.serve");
+		assertTrue("`ConstantModule.serve` takes no arguments.", function.takesNoArguments());
+		assertEquals("`ConstantModule.serve` is exported as a SavedModel signature.", TRUE, function.getSavedModelSignature());
+		assertNull("`ConstantModule.serve` passes no precondition.", function.getPassingPrecondition());
+		assertTrue("`ConstantModule.serve` is not transformed.", function.getTransformations().isEmpty());
+		assertNotNull("`ConstantModule.serve` fails with IS_SAVED_MODEL_SIGNATURE.",
+				function.getEntryMatchingFailure(PreconditionFailure.IS_SAVED_MODEL_SIGNATURE));
+		assertTrue("Inference is not attempted for `ConstantModule.serve`.",
+				function.getInferredInputSignature().isEmpty() && function.getInferredInputSignatureAbsenceReason().isEmpty());
+	}
+
+	/**
+	 * The control for https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352's scalar specifications: the method of
+	 * {@link #testSavedModelSignatureScalarSpecs()}, passed to no {@code signatures} argument, is not exported as a signature, so no scalar
+	 * specification is derived for it (#508), and P2 still de-hybridizes it under inference.
+	 */
+	@Test
+	public void testSavedModelSignatureScalarSpecsUnexported() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Function function = this.getFunction("CustomModule.control_flow");
+		assertEquals("`CustomModule.control_flow` is not exported as a SavedModel signature.", FALSE, function.getSavedModelSignature());
+		assertEquals("`CustomModule.control_flow` de-hybridizes (P2).", P2, function.getPassingPrecondition());
+		assertEquals("`CustomModule.control_flow` is de-hybridized.", Collections.singleton(CONVERT_TO_EAGER),
+				function.getTransformations());
+		assertFalse("`CustomModule.control_flow` has no inferred signature.", function.getInferredInputSignature().isPresent());
+		assertTrue("Inference is not attempted for `CustomModule.control_flow`.", function.getBlockingParameterReasons().isEmpty());
+	}
+
+	/**
+	 * Asserts that the given hybrid method, with no tensor parameter, is exported as a SavedModel signature, and that the inferred input
+	 * signature of the given scalar specifications is added to its decorator ({@link PreconditionSuccess#P4}).
+	 *
+	 * @param function The method.
+	 * @param specs The inferred signature's specifications, in parameter order.
+	 */
+	private static void helperAssertSavedModelSignatureScalarSpecs(Function function, List<TensorType> specs) {
+		assertTrue("`" + function + "` is hybrid.", function.isHybrid());
+		assertEquals("`" + function + "` has no tensor parameter.", FALSE, function.getHasTensorParameter());
+		assertEquals("`" + function + "` is exported as a SavedModel signature.", TRUE, function.getSavedModelSignature());
+		assertEquals("`" + function + "` has the scalar signature.", specs,
+				function.getInferredInputSignature().orElseThrow().singleTypes());
+		assertEquals("`" + function + "` is reconfigured.", Collections.singleton(RECONFIGURE), function.getTransformations());
+		assertEquals("`" + function + "` passes P4.", P4, function.getPassingPrecondition());
+		assertNull("`" + function + "` does not fail with IS_SAVED_MODEL_SIGNATURE.",
+				function.getEntryMatchingFailure(PreconditionFailure.IS_SAVED_MODEL_SIGNATURE));
+	}
+
+	/**
+	 * Asserts that the given hybrid method, with no tensor parameter, is exported as a SavedModel signature, that its parameter of the
+	 * given name gets no scalar specification for the given reason alone, and that the method is kept hybrid with
+	 * {@link PreconditionFailure#IS_SAVED_MODEL_SIGNATURE}.
+	 *
+	 * @param function The method.
+	 * @param name The parameter's name.
+	 * @param reason The reason the parameter gets no specification.
+	 */
+	private static void helperAssertSavedModelSignatureNoScalarSpec(Function function, String name, InferenceResult.AbsenceReason reason) {
+		assertTrue("`" + function + "` is hybrid.", function.isHybrid());
+		assertEquals("`" + function + "` has no tensor parameter.", FALSE, function.getHasTensorParameter());
+		assertEquals("`" + function + "` is exported as a SavedModel signature.", TRUE, function.getSavedModelSignature());
+
+		Parameter parameter = function.getParameters().stream().filter(p -> name.equals(p.getName())).findFirst().orElseThrow();
+		assertEquals("`" + name + "` gets no specification for the reason.", Map.of(parameter, Set.of(reason)),
+				function.getBlockingParameterReasons());
+		assertFalse("`" + function + "` has no inferred signature.", function.getInferredInputSignature().isPresent());
+		assertNull("`" + function + "` passes no precondition.", function.getPassingPrecondition());
+		assertFalse("`" + function + "` is not de-hybridized.", function.getTransformations().contains(CONVERT_TO_EAGER));
+		assertFalse("`" + function + "` is not reconfigured.", function.getTransformations().contains(RECONFIGURE));
+		assertNotNull("`" + function + "` fails with IS_SAVED_MODEL_SIGNATURE.",
+				function.getEntryMatchingFailure(PreconditionFailure.IS_SAVED_MODEL_SIGNATURE));
 	}
 
 	/**

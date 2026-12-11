@@ -596,12 +596,26 @@ public class HybridizeFunctionRefactoringProcessor extends RefactoringProcessor 
 					throw new RuntimeException("Can't determine side-effects.", e);
 				}
 
+				// Whether a hybrid function is exported as a SavedModel serving signature, which TensorFlow builds only from a
+				// tf.function, so that no hybrid-to-eager rule removes its decorator (issue 1352). A supplied input signature already
+				// keeps the function hybrid, so only a hybrid function without one is checked. Such a function is a candidate for an
+				// inferred input signature even with no tensor parameter, so under inference what its parameters receive as Python
+				// scalars is read too, and whether it is recursive below, since an added signature requires that it is not.
+				if (TRUE.equals(func.isHybrid()) && !func.getHybridizationParameters().hasInputSignatureParam())
+					func.computeSavedModelSignature(getExportAnalysis(exportAnalysis, callGraph, builder.getPointerAnalysis()));
+
+				boolean savedModelSignatureInference = func.getInferInputSignatures() && TRUE.equals(func.getSavedModelSignature());
+
+				if (savedModelSignatureInference)
+					func.computeScalarDTypes(callGraph, builder);
+
 				// Check recursion.
 				try {
 					// NOTE: Whether a hybrid function is recursive is irrelevant; if the function has no tensor parameter, de-hybridizing
 					// it does not violate semantics preservation as potential retracing happens regardless. We do, however, issue a
 					// refactoring warning when a hybrid function with a tensor parameter is recursive.
-					if (this.getAlwaysCheckRecursion() || func.getHasTensorParameter() != null && func.getHasTensorParameter())
+					if (this.getAlwaysCheckRecursion() || func.getHasTensorParameter() != null && func.getHasTensorParameter()
+							|| savedModelSignatureInference)
 						func.computeRecursion(callGraph);
 				} catch (CantComputeRecursionException e) {
 					LOG.warn("Unable to compute whether " + func + " is recursive.", e);
@@ -632,12 +646,6 @@ public class HybridizeFunctionRefactoringProcessor extends RefactoringProcessor 
 					func.computeArgumentKinds(callGraph, builder.getPointerAnalysis(), tensorTypedKeys);
 					func.computeExported(getExportAnalysis(exportAnalysis, callGraph, builder.getPointerAnalysis()));
 				}
-
-				// Whether a hybrid function is exported as a SavedModel serving signature, which TensorFlow builds only from a
-				// tf.function, so that no hybrid-to-eager rule removes its decorator (issue 1352). A supplied input signature already
-				// keeps the function hybrid, so only a hybrid function without one is checked.
-				if (TRUE.equals(func.isHybrid()) && !func.getHybridizationParameters().hasInputSignatureParam())
-					func.computeSavedModelSignature(getExportAnalysis(exportAnalysis, callGraph, builder.getPointerAnalysis()));
 
 				// Check whether the function calls an eager-only API (issue 363). Its failure is reachable in exactly the same
 				// precondition region as the barren check, so it shares the gate; overridable independently via
