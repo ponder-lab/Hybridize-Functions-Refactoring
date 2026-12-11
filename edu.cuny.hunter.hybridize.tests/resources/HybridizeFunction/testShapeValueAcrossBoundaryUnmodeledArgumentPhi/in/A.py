@@ -11,5 +11,7 @@ def pick(y, flag, c):
 
 
 c = tf.ones([3, 5])
-print(pick(tf.ones([2, 6]), True, c).shape)
-print(pick(tf.ones([3, 4]), False, c).shape)
+
+# One call site passes `flag` both values, so `pick` keeps both arms of its branch in one context.
+for flag in (True, False):
+    print(pick(tf.ones([2, 6]), flag, c).shape)

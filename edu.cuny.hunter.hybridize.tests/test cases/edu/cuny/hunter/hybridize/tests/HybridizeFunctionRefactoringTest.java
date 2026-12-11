@@ -2681,10 +2681,41 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	/**
 	 * A supplied signature declaring more parameters than are inferred from the reachable calls (#808): the inferred one leaves out a
 	 * defaulted parameter no call passes, so the two cannot be compared parameter by parameter. The signature is left unchanged with a
-	 * warning, and the disagreement precondition does not fail, since no call is shown to violate it.
+	 * warning, and the disagreement precondition does not fail, since no call is shown to violate it. Both arms of {@code f} compute with
+	 * its tensor, so it performs tensor computation even where the engine keeps only the arm its default {@code training} takes.
 	 */
 	@Test
 	public void testReconfigurePreserveCountMismatch() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Set<Function> functions = this.getFunctions();
+		assertEquals(1, functions.size());
+		Function f = functions.iterator().next();
+		assertTrue("Fixture function `f` should be hybrid.", f.isHybrid());
+		assertTrue("A signature of a different parameter count selects no transformation.", f.getTransformations().isEmpty());
+		assertTrue("The supplied signature remains modeled and untouched.",
+				f.getHybridizationParameters().getSuppliedInputSignature().isPresent());
+
+		boolean found = Arrays.stream(f.getStatus().getEntries())
+				.anyMatch(e -> e.isWarning() && e.getMessage().contains("cannot be compared parameter by parameter"));
+		assertTrue("Expected a warning that the signatures cannot be compared.", found);
+
+		assertNull("A count mismatch does not claim that a call violates the signature.",
+				f.getEntryMatchingFailure(SUPPLIED_INPUT_SIGNATURE_DISAGREES_WITH_CALLS));
+	}
+
+	/**
+	 * {@link #testReconfigurePreserveCountMismatch()} with its original fixture, whose {@code f} returns {@code t} unchanged when
+	 * {@code training} is {@code False}, which its only call leaves it. Pinned to what Ariadne 0.52.124 gives: the signature is left
+	 * unchanged with the warning that the signatures cannot be compared, and {@code f} fails HAS_NO_PRIMITIVE_PARAMETERS. On Ariadne's
+	 * master (wala/ML 992caae3e), which cuts, per calling context, the arm a guard rules out (https://github.com/wala/ML/issues/1256),
+	 * {@code f} performs no tensor computation in its only context, so the warning isn't reached, and it fails HAS_SUPPLIED_INPUT_SIGNATURE
+	 * instead. The outcome is unchanged: no transformation, and the signature left as supplied. This form, a constant flag at the call, is
+	 * the realistic one under that cutting, so the pin keeps a per-context gap in the #808 comparison visible. TODO: It fails on purpose at
+	 * the Ariadne bump that brings that change, and is then advanced deliberately.
+	 */
+	@Test
+	public void testReconfigurePreserveCountMismatchPerCall() throws Exception {
 		this.setInferInputSignatures(true);
 
 		Set<Function> functions = this.getFunctions();
@@ -16372,11 +16403,12 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	/**
 	 * Pins the conflict handling of interprocedural shape-descriptor propagation
 	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/756). {@code head_or_tail} returns differently-sliced shape
-	 * vectors from its two branches, so its tracked returns disagree and merge to the ambiguous descriptor, which then seeds
-	 * {@code prod_of}'s parameter across the call boundary; ambiguous provenance is unprovable, so the sink permits it
-	 * precision-favoringly. {@code tail_of_pair} returns a nested shape slice, whose narrowing is not composed, so it returns an untracked
-	 * shape and the call site falls back to the all-dimensions extractor seed, which proves the statically-shaped source safe. The function
-	 * still hybridizes. TODO: with the sound policy the ambiguous sink declines; invert when
+	 * vectors from its two branches, and its one call site, in a loop, passes its flag both values, so the engine keeps both branches in
+	 * one context rather than cutting the one a constant flag rules out. Its tracked returns disagree and merge to the ambiguous
+	 * descriptor, which then seeds {@code prod_of}'s parameter across the call boundary; ambiguous provenance is unprovable, so the sink
+	 * permits it precision-favoringly. {@code tail_of_pair} returns a nested shape slice, whose narrowing is not composed, so it returns an
+	 * untracked shape and the call site falls back to the all-dimensions extractor seed, which proves the statically-shaped source safe.
+	 * The function still hybridizes. TODO: with the sound policy the ambiguous sink declines; invert when
 	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/751 lands.
 	 */
 	@Test
@@ -16570,6 +16602,24 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 				function.getHasNumpyCallsOnParameters());
 		assertEquals("`flatten_leading` hybridizes bare (P1).", P1, function.getPassingPrecondition());
 		assertFalse("No signature is emitted.", function.getInferredInputSignature().isPresent());
+	}
+
+	/**
+	 * {@link #testNumpyOnAmbiguousShapeReturn()} with its original fixture, which calls {@code head_or_tail(x, True)} with a constant flag.
+	 * Pinned to what Ariadne 0.52.124 gives, which keeps both of {@code head_or_tail}'s returns, so they merge to the ambiguous descriptor
+	 * and {@code reduce_merged} hybridizes. On Ariadne's master (wala/ML 992caae3e), which cuts, per calling context, the arm a guard rules
+	 * out (https://github.com/wala/ML/issues/1256), {@code head_or_tail} keeps only its head in that call's context, and
+	 * {@code reduce_merged} is refused with HAS_NUMPY_CALLS_ON_PARAMETERS. This form, a constant flag at the call, is the realistic one
+	 * under that cutting, so the pin keeps a per-context gap in the shape-descriptor analysis visible. TODO: It fails on purpose at the
+	 * Ariadne bump that brings that change, and is then advanced deliberately, per
+	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1372.
+	 */
+	@Test
+	public void testNumpyOnAmbiguousShapeReturnPerCall() throws Exception {
+		Function reduce = getFunction("reduce_merged");
+		assertFalse("`reduce_merged`'s numpy consumes an ambiguously-merged shape, permitted precision-favoringly, and an untracked"
+				+ " nested slice recovered by the extractor seed.", reduce.getHasNumpyCallsOnParameters());
+		assertEquals("`reduce_merged` still hybridizes (P1).", P1, reduce.getPassingPrecondition());
 	}
 
 	/**
@@ -17242,7 +17292,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1225: an argument the engine doesn't model is still seen
 	 * when it merges with a constant before the call. {@code pick} passes {@code reshape_to} a value that is {@code 2} on one branch and
 	 * {@code tf.shape(c)[0]}, whose points-to set is empty, on the other, so the merged argument's points-to set holds only the constant.
-	 * The phi's operands are followed, and {@code reshape_to} is refused.
+	 * The phi's operands are followed, and {@code reshape_to} is refused. The script calls {@code pick} from one call site, in a loop, with
+	 * both flags, so the engine keeps both of its branches in one context rather than cutting the one a constant flag rules out.
 	 */
 	@Test
 	public void testShapeValueAcrossBoundaryUnmodeledArgumentPhi() throws Exception {
@@ -17250,14 +17301,67 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * {@link #testShapeValueAcrossBoundaryUnmodeledArgumentPhi()} with its original fixture, which calls {@code pick} from two call sites,
+	 * passing {@code True} at one and {@code False} at the other. Pinned to what Ariadne 0.52.124 gives: {@code reshape_to} is refused with
+	 * PASSES_SHAPE_VALUE_ACROSS_BOUNDARY. On Ariadne's master (wala/ML 992caae3e), which cuts, per calling context, the arm a guard rules
+	 * out (https://github.com/wala/ML/issues/1256), {@code pick} keeps only {@code 2} in the context of the call passing {@code True}, so
+	 * {@code reshape_to} has a primitive parameter and is refused with HAS_PRIMITIVE_PARAMETERS before the shape check runs, and
+	 * {@code pick}, which hybridizes on 0.52.124, is falsely refused with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY. This form, a constant flag at
+	 * each call, is the realistic one under that cutting, so the pin keeps a per-context gap in the #1225 analysis visible. TODO: It fails
+	 * on purpose at the Ariadne bump that brings that change, and is then advanced deliberately, per
+	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374. The assertions on {@code pick}
+	 * ({@link #assertPickHybridizes(Set)}) are the ones the fix of that issue must restore.
+	 */
+	@Test
+	public void testShapeValueAcrossBoundaryUnmodeledArgumentPhiPerCall() throws Exception {
+		Set<Function> functions = this.getFunctions();
+		assertPickHybridizes(functions);
+		assertPassesShapeValueAcrossBoundary(functions, "reshape_to");
+	}
+
+	/**
 	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1225: an argument the engine doesn't model is still seen
 	 * when a callee's returns merge it with a constant. {@code count} returns {@code 2} or {@code tf.shape(c)[0]}, whose points-to set is
 	 * empty, so its result's points-to set holds only the constant. The callee's returns are followed, and {@code reshape_to}, which
-	 * {@code pick} passes the result, is refused.
+	 * {@code pick} passes the result, is refused. The script calls {@code pick} from one call site, in a loop, with both flags, so the
+	 * engine keeps both of {@code count}'s returns in one context rather than cutting the one a constant flag rules out.
 	 */
 	@Test
 	public void testShapeValueAcrossBoundaryUnmodeledArgumentReturn() throws Exception {
 		assertPassesShapeValueAcrossBoundary(this.getFunctions(), "reshape_to");
+	}
+
+	/**
+	 * {@link #testShapeValueAcrossBoundaryUnmodeledArgumentReturn()} with its original fixture, which calls {@code pick} from two call
+	 * sites, passing {@code True} at one and {@code False} at the other. Pinned to what Ariadne 0.52.124 gives: {@code reshape_to} is
+	 * refused with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY. On Ariadne's master (wala/ML 992caae3e), which cuts, per calling context, the arm a
+	 * guard rules out (https://github.com/wala/ML/issues/1256), {@code count} returns only {@code 2} in the context of the call passing
+	 * {@code True}, so {@code reshape_to} has a primitive parameter and is refused with HAS_PRIMITIVE_PARAMETERS before the shape check
+	 * runs, and {@code pick}, which hybridizes on 0.52.124, is falsely refused with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY. This form, a
+	 * constant flag at each call, is the realistic one under that cutting, so the pin keeps a per-context gap in the #1225 analysis
+	 * visible. TODO: It fails on purpose at the Ariadne bump that brings that change, and is then advanced deliberately, per
+	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374. The assertions on {@code pick}
+	 * ({@link #assertPickHybridizes(Set)}) are the ones the fix of that issue must restore.
+	 */
+	@Test
+	public void testShapeValueAcrossBoundaryUnmodeledArgumentReturnPerCall() throws Exception {
+		Set<Function> functions = this.getFunctions();
+		assertPickHybridizes(functions);
+		assertPassesShapeValueAcrossBoundary(functions, "reshape_to");
+	}
+
+	/**
+	 * Asserts that {@code pick} hybridizes, as on Ariadne 0.52.124: it passes P1, is converted, and isn't refused with
+	 * PASSES_SHAPE_VALUE_ACROSS_BOUNDARY (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374).
+	 *
+	 * @param functions The functions under analysis.
+	 */
+	private static void assertPickHybridizes(Set<Function> functions) {
+		Function pick = findFunction(functions, "pick");
+		assertEquals("`pick` hybridizes (P1).", P1, pick.getPassingPrecondition());
+		assertTrue("`pick` is converted.", pick.getTransformations().contains(CONVERT_TO_HYBRID));
+		assertNull("`pick` doesn't fail with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY.", pick.getStatus().getEntryMatchingCode(Function.PLUGIN_ID,
+				PreconditionFailure.PASSES_SHAPE_VALUE_ACROSS_BOUNDARY.getCode()));
 	}
 
 	/**
