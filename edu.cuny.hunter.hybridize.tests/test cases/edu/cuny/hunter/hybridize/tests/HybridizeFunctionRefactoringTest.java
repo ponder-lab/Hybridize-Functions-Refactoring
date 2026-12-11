@@ -2681,7 +2681,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	/**
 	 * A supplied signature declaring more parameters than are inferred from the reachable calls (#808): the inferred one leaves out a
 	 * defaulted parameter no call passes, so the two cannot be compared parameter by parameter. The signature is left unchanged with a
-	 * warning, and the disagreement precondition does not fail, since no call is shown to violate it.
+	 * warning, and the disagreement precondition does not fail, since no call is shown to violate it. Both arms of {@code f} compute with
+	 * its tensor, so it performs tensor computation even where the engine keeps only the arm its default {@code training} takes.
 	 */
 	@Test
 	public void testReconfigurePreserveCountMismatch() throws Exception {
