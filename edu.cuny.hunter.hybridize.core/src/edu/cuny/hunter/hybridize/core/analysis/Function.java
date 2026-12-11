@@ -1950,24 +1950,19 @@ public class Function {
 									// calling convention this function will not be called by, and it raises on arity before any
 									// argument is examined. The bare decorator is what runs on that path, so withhold the signature
 									// and keep the conversion, exactly as for the statically-read-axis case below.
-									if (TRUE.equals(this.getReplicaInvoked()) && this.getInferredInputSignature().isPresent()) {
-										this.inferredInputSignature = new InferenceResult.Absent(
-												InferenceResult.AbsenceReason.WITHHELD_REPLICA_INVOKED);
-										this.addInfo(INPUT_SIGNATURE_INFERENCE,
-												"`" + this + "` is invoked through a distribution strategy, which does not preserve its "
-														+ "declared argument structure, so the signature is withheld and the function is "
-														+ "hybridized with a bare decorator instead.");
-									}
-
-									if (TRUE.equals(this.getHasUnresolvedStaticallyReadAxes())
-											&& this.getInferredInputSignature().isPresent()) {
-										this.inferredInputSignature = new InferenceResult.Absent(
-												InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES);
-										this.addInfo(INPUT_SIGNATURE_INFERENCE,
-												"The inferred input signature of `" + this + "` leaves unspecified a tensor dimension "
-														+ "its body reads statically, so the signature is withheld and the function is "
-														+ "hybridized with a bare decorator instead.");
-									}
+									// The decision is `conversionWithholdsSignature`'s, which the numpy check above reads too (issue 1372).
+									if (this.getInferredInputSignature().isPresent())
+										this.conversionWithholdsSignature().ifPresent(reason -> {
+											this.inferredInputSignature = new InferenceResult.Absent(reason);
+											this.addInfo(INPUT_SIGNATURE_INFERENCE, reason == AbsenceReason.WITHHELD_REPLICA_INVOKED ? "`"
+													+ this + "` is invoked through a distribution strategy, which does not preserve its "
+													+ "declared argument structure, so the signature is withheld and the function is "
+													+ "hybridized with a bare decorator instead."
+													: "The inferred input signature of `" + this
+															+ "` leaves unspecified a tensor dimension "
+															+ "its body reads statically, so the signature is withheld and the function is "
+															+ "hybridized with a bare decorator instead.");
+										});
 								}
 							}
 						} else if (this.isRecursive() != null) // it's recursive.
@@ -2661,6 +2656,25 @@ public class Function {
 	}
 
 	/**
+	 * Why converting this eager {@link Function} withholds its inferred input signature and writes a bare decorator, if it does: it is
+	 * reached through the replica dispatch (issue 928), whose call does not preserve the declared argument structure, or the signature
+	 * leaves unresolved an axis the body reads statically (issue 811). The one decision both {@link #check()}'s conversion and
+	 * {@link #emittedInputSignature()} read, so the numpy check judges the signature the conversion writes (issue 1372). Both facts are
+	 * computed before the check, in the same region as the numpy reads; an undetermined one withholds nothing, on both paths alike.
+	 *
+	 * @return The reason the signature is withheld, or {@link Optional#empty()} when it is not.
+	 */
+	private Optional<AbsenceReason> conversionWithholdsSignature() {
+		if (TRUE.equals(this.getReplicaInvoked()))
+			return Optional.of(AbsenceReason.WITHHELD_REPLICA_INVOKED);
+
+		if (TRUE.equals(this.getHasUnresolvedStaticallyReadAxes()))
+			return Optional.of(AbsenceReason.WITHHELD_STATICALLY_READ_AXES);
+
+		return Optional.empty();
+	}
+
+	/**
 	 * The input signature converting this eager {@link Function} would emit into its new decorator: the inferred one, unless inference is
 	 * off, the inference was blocked, its names are not reachable under the file's import shape (issue 1018), or the conversion withholds
 	 * it, for the replica dispatch (issue 928) or for an axis the body reads statically and the signature leaves unresolved (issue 811), as
@@ -2669,8 +2683,7 @@ public class Function {
 	 * @return The signature a conversion would emit, or {@link Optional#empty()} when it would emit a bare decorator.
 	 */
 	private Optional<InputSignature> emittedInputSignature() {
-		if (!this.getInferInputSignatures() || TRUE.equals(this.getReplicaInvoked())
-				|| TRUE.equals(this.getHasUnresolvedStaticallyReadAxes()))
+		if (!this.getInferInputSignatures() || this.conversionWithholdsSignature().isPresent())
 			return Optional.empty();
 
 		try {
