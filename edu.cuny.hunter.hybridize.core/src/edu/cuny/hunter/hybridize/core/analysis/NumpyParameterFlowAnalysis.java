@@ -10,6 +10,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -148,6 +149,41 @@ class NumpyParameterFlowAnalysis {
 		return result != null && result.untraceable();
 	}
 
+	/**
+	 * The shapes {@code node} (transitively, as {@link #appliesNumpyToParameters} walks) passes to NumPy that are static in every analysis
+	 * context, as requirements on the input signature emitted for the function
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1372). Each is static at trace time only if the emitted
+	 * signature keeps it static, since a trace sees the signature's shapes rather than an argument's. A shape whose source tensor is,
+	 * unchanged, one of the function's parameters requires the read axes of that parameter's specification; the ordinal is the parameter's
+	 * 0-based position among the non-receiver parameters, as {@link StaticShapeReadAnalysis#staticallyReadAxes} numbers them. Any other
+	 * shape is computed in the body, and is static at trace time when every specification is fully static, since the trace then sees the
+	 * shapes some call passes; it is returned with neither parameter nor axes. An empty set needs nothing of the signature.
+	 *
+	 * @param node The call-graph node of the checked function.
+	 * @param method True iff the function is an instance method, in which case the receiver slot is not a taint source.
+	 * @return The requirements the emitted signature must satisfy for the NumPy calls to trace.
+	 */
+	Set<StaticShapeReadAnalysis.AxisRead> staticShapeReads(CGNode node, boolean method) {
+		NumpyScanResult result = this.scanParameters(node, method);
+
+		if (result == null)
+			return Set.of();
+
+		int first = method ? 2 : 1;
+		Set<StaticShapeReadAnalysis.AxisRead> reads = new HashSet<>();
+
+		for (ShapeDescriptor read : result.staticReads()) {
+			Origin origin = read.origin();
+
+			if (origin != null && origin.frame().equals(node) && origin.slot() >= first)
+				reads.add(new StaticShapeReadAnalysis.AxisRead(Set.of(origin.slot() - first), read.dims()));
+			else
+				reads.add(new StaticShapeReadAnalysis.AxisRead(null, null));
+		}
+
+		return reads;
+	}
+
 	/** The scan of {@code node} seeded with its parameters, or {@code null} when it has no IR or no parameter to seed. */
 	private NumpyScanResult scanParameters(CGNode node, boolean method) {
 		IR ir = node.getIR();
@@ -188,8 +224,116 @@ class NumpyParameterFlowAnalysis {
 	 * frame need not be the frame the sink sits in: the descriptor crosses call boundaries with the shape taint (argument seeding and
 	 * return flow, https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/756), and the (node, value number) lookup stays
 	 * valid because the tensor-type index is global. See https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/747.
+	 * <p>
+	 * The {@code origin} names the parameter the source tensor is, unchanged, when it is one ({@code null} otherwise), so a read can be
+	 * resolved against the input signature HFR emits for the checked function
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1372). It does not take part in the staticness verdict, which
+	 * reads only the source tensor's types.
 	 */
-	private record ShapeDescriptor(CGNode sourceNode, int sourceTensor, Set<Integer> dims) {
+	private record ShapeDescriptor(CGNode sourceNode, int sourceTensor, Set<Integer> dims, Origin origin) {
+
+		/**
+		 * This descriptor with its origin replaced.
+		 *
+		 * @param newOrigin The parameter the source tensor is, or {@code null} when it is none or is unknown.
+		 * @return The descriptor covering the same dimensions of the same source tensor, with {@code newOrigin}.
+		 */
+		ShapeDescriptor withOrigin(Origin newOrigin) {
+			return new ShapeDescriptor(this.sourceNode(), this.sourceTensor(), this.dims(), newOrigin);
+		}
+
+		/**
+		 * True iff {@code other} covers the same dimensions of the same source tensor, whatever either's origin.
+		 *
+		 * @param other The descriptor to compare with.
+		 * @return True iff both describe the same shape.
+		 */
+		boolean sameShape(ShapeDescriptor other) {
+			return Objects.equals(this.sourceNode(), other.sourceNode()) && this.sourceTensor() == other.sourceTensor()
+					&& Objects.equals(this.dims(), other.dims());
+		}
+	}
+
+	/**
+	 * A parameter of a call-graph node: the parameter in position {@code slot} of {@code frame}'s parameter value numbers, where slot
+	 * {@code 0} is the function object itself.
+	 *
+	 * @param frame The node whose parameter it is.
+	 * @param slot The parameter's position.
+	 */
+	private record Origin(CGNode frame, int slot) {
+	}
+
+	/**
+	 * A descriptor covering every dimension of {@code tensor} in {@code node}, whose origin is the parameter {@code tensor} is, if any.
+	 *
+	 * @param node The node defining {@code tensor}.
+	 * @param tensor The value number of the tensor whose shape is read.
+	 * @return The descriptor.
+	 */
+	private static ShapeDescriptor describeShapeOf(CGNode node, int tensor) {
+		return new ShapeDescriptor(node, tensor, null, originOf(node, tensor));
+	}
+
+	/**
+	 * The parameter of {@code node} that {@code value} is, or {@code null} when it is none.
+	 *
+	 * @param node The node defining {@code value}.
+	 * @param value A value number of {@code node}.
+	 * @return The parameter, or {@code null}.
+	 */
+	private static Origin originOf(CGNode node, int value) {
+		int[] parameters = node.getIR().getSymbolTable().getParameterValueNumbers();
+
+		for (int slot = 1; slot < parameters.length; slot++)
+			if (parameters[slot] == value)
+				return new Origin(node, slot);
+
+		return null;
+	}
+
+	/**
+	 * {@code descriptor} as seen by the caller of {@code target}: an origin that is one of {@code target}'s parameters becomes the
+	 * parameter of {@code node} passed in that position, or is lost when the argument is no parameter or its position can't be aligned. A
+	 * starred argument makes every position from it on unreliable (wala/ML#751), and a keyword argument has no position. Any other
+	 * descriptor is unchanged.
+	 *
+	 * @param descriptor The descriptor carried out of {@code target}.
+	 * @param target The callee.
+	 * @param node The caller.
+	 * @param invoke The call in {@code node}.
+	 * @return The descriptor with its origin in the caller's terms.
+	 */
+	private static ShapeDescriptor reanchor(ShapeDescriptor descriptor, CGNode target, CGNode node, PythonInvokeInstruction invoke) {
+		Origin origin = descriptor.origin();
+
+		if (origin == null || !origin.frame().equals(target))
+			return descriptor;
+
+		int slot = origin.slot();
+		int firstStarred = invoke.firstStarredPosition();
+		boolean aligned = slot < invoke.getNumberOfPositionalParameters() && (firstStarred < 0 || slot < firstStarred);
+
+		return descriptor.withOrigin(aligned ? originOf(node, invoke.getUse(slot)) : null);
+	}
+
+	/**
+	 * The provenance of {@code existing} and {@code incoming} joined: either when the other is absent, the ambiguous descriptor when they
+	 * describe different shapes, and otherwise their shared shape, keeping the origin only when both agree on it. Dropping a disagreeing
+	 * origin leaves the staticness verdict as it was, since the verdict reads no origin.
+	 *
+	 * @param existing The descriptor already recorded, or {@code null}.
+	 * @param incoming The descriptor arriving.
+	 * @return The joined descriptor.
+	 */
+	private static ShapeDescriptor join(ShapeDescriptor existing, ShapeDescriptor incoming) {
+		if (existing == null)
+			return incoming;
+
+		if (existing == AMBIGUOUS_DESCRIPTOR || incoming == AMBIGUOUS_DESCRIPTOR || !existing.sameShape(incoming))
+			return AMBIGUOUS_DESCRIPTOR;
+
+		return Objects.equals(existing.origin(), incoming.origin()) ? existing : existing.withOrigin(null);
 	}
 
 	/** The staticness verdict for numpy over a shape-derived value: safe, a crash (dynamic dim), or unprovable (⊤/unresolved). */
@@ -501,9 +645,11 @@ class NumpyParameterFlowAnalysis {
 	 * {@link ShapeDescriptor} the node's returns carry, so a caller keeps resolving staticness across the return boundary
 	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/756). The descriptor is {@code null} when no shape-tainted
 	 * value is returned <em>or</em> any returned shape lacks a descriptor (provenance is dropped rather than partially trusted);
-	 * conflicting tracked returns merge to the ambiguous descriptor instead.
+	 * conflicting tracked returns merge to the ambiguous descriptor instead. The {@code staticReads} are the shapes NumPy reads that are
+	 * static in every analysis context, which are safe only where the emitted input signature keeps them static (issue 1372).
 	 */
-	private record NumpyScanResult(boolean sink, boolean valueEscapes, ShapeDescriptor returnDescriptor, boolean untraceable) {
+	private record NumpyScanResult(boolean sink, boolean valueEscapes, ShapeDescriptor returnDescriptor, boolean untraceable,
+			Set<ShapeDescriptor> staticReads) {
 	}
 
 	/**
@@ -513,8 +659,9 @@ class NumpyParameterFlowAnalysis {
 	 * user-defined shape extractor such as {@code get_shape_list}); it carries a {@link ShapeDescriptor} identifying the source tensor and
 	 * the dimensions it covers, narrowed as the shape vector is sliced ({@code [-k:]}, with the bound resolved via the pointer analysis).
 	 * numpy over a shape-tainted argument is declined only when a covered dimension is provably dynamic in the source tensor's
-	 * {@link TensorType} ({@link #numpyOverShapeStaticness}); a proven-static shape is safe, and only a provably-dynamic covered dimension
-	 * is a sink. The descriptor crosses call boundaries with the taint
+	 * {@link TensorType} ({@link #numpyOverShapeStaticness}); only a provably-dynamic covered dimension is a sink, and a proven-static
+	 * shape is collected among the result's static reads, which are safe only where the emitted input signature keeps them static (issue
+	 * 1372). The descriptor crosses call boundaries with the taint
 	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/756): a shape-tainted argument seeds its descriptor onto the
 	 * callee's parameter ({@code shapeDescriptorSeed}), and a callee returning a tracked shape carries its (possibly slice-narrowed)
 	 * descriptor back to the call-site result, so staticness resolves in whichever frame the sink sits. An unprovable shape - a ⊤ type or
@@ -565,12 +712,12 @@ class NumpyParameterFlowAnalysis {
 			return cached;
 
 		// Optimistic cycle guard: a recursive revisit contributes nothing new.
-		this.memo.put(key, new NumpyScanResult(false, false, null, false));
+		this.memo.put(key, new NumpyScanResult(false, false, null, false, Set.of()));
 
 		IR ir = node.getIR();
 
 		if (ir == null)
-			return new NumpyScanResult(false, false, null, false);
+			return new NumpyScanResult(false, false, null, false, Set.of());
 
 		DefUse defUse = node.getDU();
 		Set<Integer> valueTainted = new HashSet<>(valueSeed);
@@ -596,6 +743,10 @@ class NumpyParameterFlowAnalysis {
 		// Python applied to a tensor in a way tracing cannot carry, from a callee or a closure (issue 1074); this node's own uses are read
 		// after the walk.
 		boolean untraceable = false;
+		// The shapes NumPy reads, here or in a function scanned from here, that are static in every analysis context (issue 1372).
+		Set<ShapeDescriptor> staticReads = new HashSet<>();
+		// The shape-tainted values this node passes to NumPy, whose final descriptors are read after the walk (issue 1372).
+		Set<Integer> numpyShapeArguments = new HashSet<>();
 		// The descriptor this node's returns carry back to the caller: set while all tracked-shape returns agree, poisoned to
 		// AMBIGUOUS_DESCRIPTOR on a conflict, and dropped entirely (null) when an untracked shape is returned.
 		ShapeDescriptor returnDescriptor = null;
@@ -625,6 +776,8 @@ class NumpyParameterFlowAnalysis {
 							if (r.untraceable())
 								untraceable = true;
 
+							staticReads.addAll(r.staticReads());
+
 							if (r.valueEscapes()) {
 								valueEscapes = true;
 
@@ -646,6 +799,8 @@ class NumpyParameterFlowAnalysis {
 
 					if (r.untraceable())
 						untraceable = true;
+
+					staticReads.addAll(r.staticReads());
 				}
 
 				if (worklist.isEmpty())
@@ -696,8 +851,8 @@ class NumpyParameterFlowAnalysis {
 
 					if (SHAPE_MEMBER_NAME.equals(member)) {
 						for (int d = 0; d < read.getNumberOfDefs(); d++)
-							colorShapeFrom(read.getDef(d), new ShapeDescriptor(node, valueNumber, null), valueTainted, shapeTainted,
-									shapeDescriptors, worklist);
+							colorShapeFrom(read.getDef(d), describeShapeOf(node, valueNumber), valueTainted, shapeTainted, shapeDescriptors,
+									worklist);
 						continue;
 					}
 				}
@@ -716,6 +871,10 @@ class NumpyParameterFlowAnalysis {
 
 							if (descriptor != null && this.numpyOverShapeStaticness(descriptor) == ShapeStaticness.DYNAMIC)
 								sink = true;
+
+							// Whether the shape is static is read once the walk settles, from the descriptor the value ends with: one
+							// it holds now may yet be poisoned by a later merge (issue 1372).
+							numpyShapeArguments.add(valueNumber);
 						}
 
 						continue;
@@ -767,8 +926,7 @@ class NumpyParameterFlowAnalysis {
 
 					// tf.shape/size/rank consume a tensor and return shape metadata covering every dimension of the argument tensor.
 					if (this.invokesShapeMetadataOp(node, invoke, defUse)) {
-						ShapeDescriptor descriptor = invoke.getNumberOfUses() > 1 ? new ShapeDescriptor(node, invoke.getUse(1), null)
-								: null;
+						ShapeDescriptor descriptor = invoke.getNumberOfUses() > 1 ? describeShapeOf(node, invoke.getUse(1)) : null;
 
 						for (int d = 0; d < invoke.getNumberOfDefs(); d++)
 							if (descriptor != null)
@@ -853,12 +1011,14 @@ class NumpyParameterFlowAnalysis {
 							if (r.valueEscapes())
 								calleeValueEscapes = true;
 
+							// A read the callee's NumPy makes of one of its parameters' shapes is a read of the argument's shape here.
+							for (ShapeDescriptor read : r.staticReads())
+								staticReads.add(reanchor(read, target, node, invoke));
+
 							if (r.returnDescriptor() == null)
 								calleeReturnDescriptorDropped = true;
-							else if (calleeReturnDescriptor == null)
-								calleeReturnDescriptor = r.returnDescriptor();
-							else if (!calleeReturnDescriptor.equals(r.returnDescriptor()))
-								calleeReturnDescriptor = AMBIGUOUS_DESCRIPTOR;
+							else
+								calleeReturnDescriptor = join(calleeReturnDescriptor, reanchor(r.returnDescriptor(), target, node, invoke));
 						}
 
 					if (calleeReturnDescriptorDropped)
@@ -883,7 +1043,7 @@ class NumpyParameterFlowAnalysis {
 					ShapeDescriptor extractorDescriptor = null;
 
 					if (resultShape && shapeExtractor && !valueSlots.isEmpty())
-						extractorDescriptor = new ShapeDescriptor(node, invoke.getUse(valueSlots.iterator().next()), null);
+						extractorDescriptor = describeShapeOf(node, invoke.getUse(valueSlots.iterator().next()));
 
 					ShapeDescriptor resultDescriptor = calleeReturnDescriptor != null ? calleeReturnDescriptor : extractorDescriptor;
 
@@ -913,10 +1073,8 @@ class NumpyParameterFlowAnalysis {
 
 						if (descriptor == null)
 							returnedUntrackedShape = true;
-						else if (returnDescriptor == null)
-							returnDescriptor = descriptor;
-						else if (!returnDescriptor.equals(descriptor))
-							returnDescriptor = AMBIGUOUS_DESCRIPTOR;
+						else
+							returnDescriptor = join(returnDescriptor, descriptor);
 					}
 					continue;
 				}
@@ -966,7 +1124,19 @@ class NumpyParameterFlowAnalysis {
 		if (!untraceable)
 			untraceable = this.appliesUntraceablePythonToTensors(node, ir, defUse);
 
-		NumpyScanResult result = new NumpyScanResult(sink, valueEscapes, returnedUntrackedShape ? null : returnDescriptor, untraceable);
+		// A shape NumPy reads that is static in every context the analysis saw is safe only if the emitted signature keeps it static,
+		// since a trace sees the signature's shapes rather than the arguments' (issue 1372). An empty slice reads nothing, and a value
+		// that ended value-tainted is a sink already.
+		for (int argument : numpyShapeArguments) {
+			ShapeDescriptor descriptor = shapeDescriptors.get(argument);
+
+			if (!valueTainted.contains(argument) && descriptor != null && (descriptor.dims() == null || !descriptor.dims().isEmpty())
+					&& this.numpyOverShapeStaticness(descriptor) == ShapeStaticness.STATIC)
+				staticReads.add(descriptor);
+		}
+
+		NumpyScanResult result = new NumpyScanResult(sink, valueEscapes, returnedUntrackedShape ? null : returnDescriptor, untraceable,
+				Set.copyOf(staticReads));
 		this.memo.put(key, result);
 		return result;
 	}
@@ -1133,14 +1303,18 @@ class NumpyParameterFlowAnalysis {
 
 	/**
 	 * A stable rendering of {@code descriptor} for the scan's memo key: the source node's call-graph number, the source tensor's value
-	 * number, and the covered dimensions ({@code *} = all dimensions; {@code !} = ambiguous provenance).
+	 * number, the covered dimensions ({@code *} = all dimensions; {@code !} = ambiguous provenance), and the origin's node and parameter
+	 * position, if any.
 	 */
 	private String renderDescriptorForMemoKey(ShapeDescriptor descriptor) {
 		if (descriptor.sourceNode() == null)
 			return "!";
 
+		Origin origin = descriptor.origin();
+
 		return this.callGraph.getNumber(descriptor.sourceNode()) + "@" + descriptor.sourceTensor()
-				+ (descriptor.dims() == null ? ":*" : ":" + new TreeSet<>(descriptor.dims()));
+				+ (descriptor.dims() == null ? ":*" : ":" + new TreeSet<>(descriptor.dims()))
+				+ (origin == null ? "" : "<" + this.callGraph.getNumber(origin.frame()) + "#" + origin.slot());
 	}
 
 	/** Colors {@code value} with the value taint (which dominates any shape taint) and enqueues it when newly tainted. */
@@ -1167,7 +1341,7 @@ class NumpyParameterFlowAnalysis {
 	 * scan cannot rely on a single source's staticness. Its {@code null} source node makes {@link #numpyOverShapeStaticness} report
 	 * {@link ShapeStaticness#TOP} (unprovable), the conservative outcome.
 	 */
-	private static final ShapeDescriptor AMBIGUOUS_DESCRIPTOR = new ShapeDescriptor(null, -1, null);
+	private static final ShapeDescriptor AMBIGUOUS_DESCRIPTOR = new ShapeDescriptor(null, -1, null, null);
 
 	/**
 	 * Colors {@code value} with the shape taint and records the {@code descriptor} of the tensor dimensions it covers, so a downstream
@@ -1183,15 +1357,13 @@ class NumpyParameterFlowAnalysis {
 		ShapeDescriptor existing = shapeDescriptors.get(value);
 
 		// Poison on conflicting provenance (two shape sources merged into this value); an already-poisoned value stays poisoned.
-		ShapeDescriptor updated = existing == AMBIGUOUS_DESCRIPTOR || existing != null && !existing.equals(descriptor)
-				? AMBIGUOUS_DESCRIPTOR
-				: descriptor;
+		ShapeDescriptor updated = join(existing, descriptor);
 
 		shapeDescriptors.put(value, updated);
 
 		// Re-enqueue on a first taint OR a descriptor change, so a value already popped is re-scanned with the new (possibly poisoned)
 		// descriptor rather than leaving a sink decided on the stale one. Descriptors are monotone (unset -> concrete -> ambiguous), so
-		// this terminates.
+		// this terminates; a dropped origin is one more step of the same order.
 		boolean newlyTainted = shapeTainted.add(value);
 
 		if (newlyTainted || !updated.equals(existing))
@@ -1224,7 +1396,7 @@ class NumpyParameterFlowAnalysis {
 		int rank = this.sourceRank(base);
 		Set<Integer> dims = rank < 0 ? resolveRankFreeSliceDims(start, stop, step) : resolveSliceDims(start, stop, step, rank);
 
-		return dims == null ? null : new ShapeDescriptor(base.sourceNode(), base.sourceTensor(), dims);
+		return dims == null ? null : new ShapeDescriptor(base.sourceNode(), base.sourceTensor(), dims, base.origin());
 	}
 
 	/**

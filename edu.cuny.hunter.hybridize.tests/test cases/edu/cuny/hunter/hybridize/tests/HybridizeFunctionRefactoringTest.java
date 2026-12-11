@@ -16395,6 +16395,11 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * is likewise typed ⊤ (https://github.com/wala/ML/issues/704) and is recovered. TODO: with the sound policy this ⊤ case declines;
 	 * invert when https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/751 lands (blocked on
 	 * https://github.com/wala/ML/issues/704).
+	 * <p>
+	 * TODO: The analysis now types {@code x} with a static shape of rank 2, so the read is static in every context rather than ⊤, and the
+	 * fixture no longer exercises the ⊤ case its note says it must switch away from. The function converts because the read is static and
+	 * no signature is emitted (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1372), not because a ⊤ shape is
+	 * permitted. Restore the ⊤ case with another deterministic ⊤ source.
 	 */
 	@Test
 	public void testNumpyOnTopShape() throws Exception {

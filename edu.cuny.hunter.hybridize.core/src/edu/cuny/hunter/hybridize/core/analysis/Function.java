@@ -1552,6 +1552,14 @@ public class Function {
 	private Boolean hasNumpyCallsOnParameters;
 
 	/**
+	 * The shapes this {@link Function}'s body (transitively) passes to NumPy that are static in every analysis context, collected over its
+	 * call-graph nodes as requirements on the input signature it is emitted with. A trace sees the signature's shapes rather than an
+	 * argument's, so each read is static at trace time only if the emitted signature keeps it static
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1372). Empty when none is read or the reads were not computed.
+	 */
+	private Set<StaticShapeReadAnalysis.AxisRead> numpyStaticShapeReads = Set.of();
+
+	/**
 	 * True iff this {@link Function}'s body (transitively) applies Python to a tensor, as the tensor-type analysis types it, in a way
 	 * tracing cannot carry: {@code bool} of it, or a branch on it whose paths disagree about {@code None}. {@code null} when undetermined.
 	 * See https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1074 and
@@ -1727,6 +1735,13 @@ public class Function {
 								// second safety failure in the family; also precedes the benefit signal.
 								this.addFailure(PreconditionFailure.HAS_NUMPY_CALLS_ON_PARAMETERS,
 										"Can't hybridize a function that applies numpy to values derived from its parameters.");
+							else if (this.appliesNumpyToShapesUnfixedBySignature())
+								// Applies numpy to a shape that is static in every call, but that the signature it would be emitted with
+								// leaves None at trace time, which numpy rejects (issue 1372). The same safety failure, read against the
+								// emitted signature.
+								this.addFailure(PreconditionFailure.HAS_NUMPY_CALLS_ON_PARAMETERS,
+										"Can't hybridize a function that applies numpy to a tensor dimension its emitted input signature "
+												+ "does not fix; the dimension may be None at trace time, which numpy rejects.");
 							else if (this.getHasUntraceablePythonOnParameters() != null && this.getHasUntraceablePythonOnParameters())
 								// Applies Python to a tensor in a way tracing cannot carry (issues 1074 and 1083). A safety failure
 								// in the same family; also precedes the benefit signal.
@@ -2589,6 +2604,15 @@ public class Function {
 
 		LOG.info(this + (numpyOnParameters ? " applies numpy to its parameters." : " applies no numpy to its parameters."));
 
+		// The same walk collects the shapes NumPy reads that are static in every context, which the emitted signature must keep static
+		// (issue 1372).
+		Set<StaticShapeReadAnalysis.AxisRead> numpyReads = new HashSet<>();
+
+		for (CGNode cgNode : nodes)
+			numpyReads.addAll(numpyParameterFlowAnalysis.staticShapeReads(cgNode, this.isMethod()));
+
+		this.numpyStaticShapeReads = Collections.unmodifiableSet(numpyReads);
+
 		// The same walk decides the untraceable Python uses (issue 1074), so its memo serves both.
 		this.hasUntraceablePythonOnParameters = nodes.stream()
 				.anyMatch(cgNode -> numpyParameterFlowAnalysis.appliesUntraceablePythonToParameters(cgNode, this.isMethod()));
@@ -2612,6 +2636,49 @@ public class Function {
 	 */
 	public Boolean getHasNumpyCallsOnParameters() {
 		return this.hasNumpyCallsOnParameters;
+	}
+
+	/**
+	 * True iff this {@link Function} passes NumPy a shape that is static in every analysis context, but that the input signature it would
+	 * be emitted with does not keep static (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1372). A trace sees the
+	 * signature's shapes rather than an argument's, so an axis the signature leaves {@code None} is {@code None} in the shape NumPy reads,
+	 * and the call raises. A read whose source tensor is no parameter can't be attributed to an axis of the signature, so it is kept static
+	 * only by a fully static signature ({@link #isUnresolvedRead}). With no signature emitted, the bare decorator traces each call with its
+	 * own shapes, and the decorator a conversion writes never relaxes them ({@link #convertToHybrid()}), so a read static in every context
+	 * stays static and the function is not refused on its account. A read of a function this one calls is attributed to this one's
+	 * parameters by the walk, so a caller emitted with a signature is refused when the signature leaves its callee's read axis
+	 * {@code None}.
+	 *
+	 * @return True iff a NumPy call's static shape read is not kept static by the emitted signature.
+	 */
+	private boolean appliesNumpyToShapesUnfixedBySignature() {
+		if (this.numpyStaticShapeReads.isEmpty())
+			return false;
+
+		Optional<InputSignature> emitted = this.emittedInputSignature();
+
+		return emitted.isPresent() && this.numpyStaticShapeReads.stream().anyMatch(this::isUnresolvedRead);
+	}
+
+	/**
+	 * The input signature converting this eager {@link Function} would emit into its new decorator: the inferred one, unless inference is
+	 * off, the inference was blocked, its names are not reachable under the file's import shape (issue 1018), or the conversion withholds
+	 * it, for the replica dispatch (issue 928) or for an axis the body reads statically and the signature leaves unresolved (issue 811), as
+	 * {@link #check()} does once the conversion is decided. The decorator a conversion writes never relaxes retracing.
+	 *
+	 * @return The signature a conversion would emit, or {@link Optional#empty()} when it would emit a bare decorator.
+	 */
+	private Optional<InputSignature> emittedInputSignature() {
+		if (!this.getInferInputSignatures() || TRUE.equals(this.getReplicaInvoked())
+				|| TRUE.equals(this.getHasUnresolvedStaticallyReadAxes()))
+			return Optional.empty();
+
+		try {
+			return this.canEmitInferredInputSignature() ? this.inferInputSignature().signature() : Optional.empty();
+		} catch (IllegalStateException _) {
+			// Inference's degenerate no-parameter state, as in `computeUnresolvedStaticallyReadAxes`: nothing is emitted.
+			return Optional.empty();
+		}
 	}
 
 	/**
