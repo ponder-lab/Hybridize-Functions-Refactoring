@@ -17119,11 +17119,13 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * {@code pick}, which hybridizes on 0.52.124, is falsely refused with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY. This form, a constant flag at
 	 * each call, is the realistic one under that cutting, so the pin keeps a per-context gap in the #1225 analysis visible. TODO: It fails
 	 * on purpose at the Ariadne bump that brings that change, and is then advanced deliberately, per
-	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374.
+	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374. The assertions on {@code pick}
+	 * ({@link #assertPickHybridizes(Set)}) are the ones the fix of that issue must restore.
 	 */
 	@Test
 	public void testShapeValueAcrossBoundaryUnmodeledArgumentPhiPerCall() throws Exception {
 		Set<Function> functions = this.getFunctions();
+		assertPickHybridizes(functions);
 		assertPassesShapeValueAcrossBoundary(functions, "reshape_to");
 	}
 
@@ -17148,12 +17150,28 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * runs, and {@code pick}, which hybridizes on 0.52.124, is falsely refused with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY. This form, a
 	 * constant flag at each call, is the realistic one under that cutting, so the pin keeps a per-context gap in the #1225 analysis
 	 * visible. TODO: It fails on purpose at the Ariadne bump that brings that change, and is then advanced deliberately, per
-	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374.
+	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374. The assertions on {@code pick}
+	 * ({@link #assertPickHybridizes(Set)}) are the ones the fix of that issue must restore.
 	 */
 	@Test
 	public void testShapeValueAcrossBoundaryUnmodeledArgumentReturnPerCall() throws Exception {
 		Set<Function> functions = this.getFunctions();
+		assertPickHybridizes(functions);
 		assertPassesShapeValueAcrossBoundary(functions, "reshape_to");
+	}
+
+	/**
+	 * Asserts that {@code pick} hybridizes, as on Ariadne 0.52.124: it passes P1, is converted, and isn't refused with
+	 * PASSES_SHAPE_VALUE_ACROSS_BOUNDARY (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374).
+	 *
+	 * @param functions The functions under analysis.
+	 */
+	private static void assertPickHybridizes(Set<Function> functions) {
+		Function pick = findFunction(functions, "pick");
+		assertEquals("`pick` hybridizes (P1).", P1, pick.getPassingPrecondition());
+		assertTrue("`pick` is converted.", pick.getTransformations().contains(CONVERT_TO_HYBRID));
+		assertNull("`pick` doesn't fail with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY.", pick.getStatus().getEntryMatchingCode(Function.PLUGIN_ID,
+				PreconditionFailure.PASSES_SHAPE_VALUE_ACROSS_BOUNDARY.getCode()));
 	}
 
 	/**
