@@ -61,7 +61,9 @@ public sealed interface InferenceResult {
 		 * A parameter is not classified as tensor-typed by any phase and declares no default, so it is a <em>required</em> argument for
 		 * which {@code tf.function(input_signature=...)} demands a {@code TensorSpec} that cannot be synthesized (#508). A non-tensor
 		 * parameter that declares a default is not this case: TensorFlow requires a spec per required argument only, so it may be omittable
-		 * instead ({@link #DEFAULTED_PARAMETER_SUPPLIED}, {@link #DEFAULTED_PARAMETER_PRECEDES_SPEC}, #787).
+		 * instead ({@link #DEFAULTED_PARAMETER_SUPPLIED}, {@link #DEFAULTED_PARAMETER_PRECEDES_SPEC}, #787). For a function exported as a
+		 * SavedModel signature, whose parameter receiving Python scalars of one dtype is specified as a scalar tensor (#1352), it is a
+		 * parameter receiving a value that is not a Python {@code int}, {@code float} or {@code bool}, or one the analysis can't tell is.
 		 */
 		NON_TENSOR_PARAMETER,
 
@@ -125,7 +127,9 @@ public sealed interface InferenceResult {
 		/**
 		 * A parameter receives tensors with conflicting <em>concrete</em> dtypes across call sites, so its dtype set has more than one
 		 * member once {@code UNKNOWN} is excluded. The exclusion is the point: {@code UNKNOWN} is not a dtype the callers chose, so
-		 * counting it as one reported a conflict where a context merely failed to resolve. That case is {@link #PARTIAL_DTYPE} (#969).
+		 * counting it as one reported a conflict where a context merely failed to resolve. That case is {@link #PARTIAL_DTYPE} (#969). Also
+		 * reported for a parameter of a function exported as a SavedModel signature that receives Python scalars TensorFlow converts to
+		 * more than one dtype, such as an {@code int} and a {@code bool} (#1352).
 		 */
 		HETEROGENEOUS_DTYPE,
 
@@ -142,7 +146,9 @@ public sealed interface InferenceResult {
 		/**
 		 * A parameter receives a tensor whose dtype cannot be determined (dtype-⊤: a single agreed {@code UNKNOWN}), which is not a valid
 		 * runtime dtype for {@code tf.function(input_signature=...)} (#494). Every context is {@code UNKNOWN}; a mix of one concrete dtype
-		 * and {@code UNKNOWN} is {@link #PARTIAL_DTYPE}.
+		 * and {@code UNKNOWN} is {@link #PARTIAL_DTYPE}. Also reported for a parameter of a function exported as a SavedModel signature
+		 * that receives a Python {@code int} whose value the analysis doesn't know, which TensorFlow converts to {@code int32} or to
+		 * {@code int64} by its value (#1352).
 		 */
 		UNKNOWN_DTYPE,
 
