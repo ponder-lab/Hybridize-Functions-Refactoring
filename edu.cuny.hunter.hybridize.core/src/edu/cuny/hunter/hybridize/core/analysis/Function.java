@@ -3098,11 +3098,12 @@ public class Function {
 	}
 
 	/**
-	 * Joins the engine's readings of a parameter in each of a function's nodes (issue 1352). Readings that are all {@link Kind#SCALAR} of
-	 * one dtype join to that dtype. Otherwise, the join is the first of {@link Kind#UNKNOWN}, {@link Kind#NOT_SCALAR} and
-	 * {@link Kind#INT_OF_UNKNOWN_VALUE} that some reading is, in that order, as the engine joins the members of one points-to set, and
-	 * {@link Kind#MIXED} with every reading's dtypes when the readings are Python scalars of several dtypes. No readings join to
-	 * {@link Kind#UNKNOWN}.
+	 * Joins the engine's readings of a parameter in each of a function's nodes (issue 1352), as the engine joins the members of one
+	 * points-to set. The join is {@link Kind#UNKNOWN} when some reading is, and otherwise {@link Kind#NOT_SCALAR} when some reading is. It
+	 * is {@link Kind#INT_OF_UNKNOWN_VALUE} when some reading is and every other is an integer dtype. Otherwise, readings of one dtype join
+	 * to that dtype, and readings of several to {@link Kind#MIXED} with all of them. An {@code int} of unknown value beside a reading of
+	 * another dtype, such as a {@code float}, adds both integer dtypes it may convert to, so that reading's dtype is not lost. No readings
+	 * join to {@link Kind#UNKNOWN}.
 	 *
 	 * @param readings The readings, one per node.
 	 * @return The join.
@@ -3119,9 +3120,17 @@ public class Function {
 			dtypes.addAll(reading.dtypes());
 		}
 
-		for (Kind kind : List.of(Kind.UNKNOWN, Kind.NOT_SCALAR, Kind.INT_OF_UNKNOWN_VALUE))
+		for (Kind kind : List.of(Kind.UNKNOWN, Kind.NOT_SCALAR))
 			if (kinds.contains(kind))
 				return new ScalarDType(kind, Set.of());
+
+		if (kinds.contains(Kind.INT_OF_UNKNOWN_VALUE)) {
+			if (EnumSet.of(DType.INT32, DType.INT64).containsAll(dtypes))
+				return new ScalarDType(Kind.INT_OF_UNKNOWN_VALUE, Set.of());
+
+			dtypes.add(DType.INT32);
+			dtypes.add(DType.INT64);
+		}
 
 		return new ScalarDType(dtypes.size() == 1 ? Kind.SCALAR : Kind.MIXED, Set.copyOf(dtypes));
 	}

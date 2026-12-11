@@ -19692,6 +19692,19 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 	/**
 	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: a hybrid method exported as a SavedModel signature,
+	 * called with a Python int whose value is unknown at one call and a float at another, gets no specification, and is kept hybrid with
+	 * {@link PreconditionFailure#IS_SAVED_MODEL_SIGNATURE}. The reason is the dtypes' disagreement: the float's {@code float32} is not lost
+	 * beside the int's unknown value.
+	 */
+	@Test
+	public void testSavedModelSignatureScalarSpecCountedIntAndFloat() throws Exception {
+		this.setInferInputSignatures(true);
+		helperAssertSavedModelSignatureNoScalarSpec(this.getFunction("IncrementModule.increment"), "x",
+				InferenceResult.AbsenceReason.HETEROGENEOUS_DTYPE);
+	}
+
+	/**
+	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: a hybrid method exported as a SavedModel signature,
 	 * called with a Python string, which is no Python scalar the engine gives a dtype, gets no specification, and is kept hybrid with
 	 * {@link PreconditionFailure#IS_SAVED_MODEL_SIGNATURE}.
 	 */
