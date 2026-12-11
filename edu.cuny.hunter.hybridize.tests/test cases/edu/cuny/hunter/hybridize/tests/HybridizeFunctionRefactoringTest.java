@@ -16507,6 +16507,57 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1372 for a read in a method that a decorated caller calls,
+	 * as {@code flattener.inner(x, w)} from a function or {@code self.inner(x, w)} from a method. The call passes {@code x} and {@code w}
+	 * in its first two argument positions, while the method receives them after its receiver, so the read is attributed to the caller's
+	 * parameters only by following the call into the method through its trampoline. Every caller is called with leading extents 3 and 5, so
+	 * its inferred signature is {@code [None, 4]} for {@code x} and {@code [4, 5]} for {@code w}. Measured on TensorFlow 2.9.3:
+	 * <ul>
+	 * <li>{@code outer} and {@code Flattener.outer_method} reach {@code inner}, which applies {@code np.prod} to {@code x}'s leading axis.
+	 * Decorated with that signature, each raises a {@code TypeError} in user code at trace time, and decorated bare, each runs and matches
+	 * eager. The statically-read-axis check (issue 811) withholds the signature, so each converts with the bare decorator.</li>
+	 * <li>{@code outer_reshaped} and {@code Flattener.outer_method_reshaped} reach {@code inner_reshaped}, which reads the leading axis of
+	 * a tensor it reshapes from {@code x}. The signature is emitted, and decorated with it, each raises a {@code TypeError} in user code at
+	 * trace time. The read can't be attributed to an axis of the signature, so each is refused.</li>
+	 * <li>{@code outer_weights}, {@code Flattener.outer_method_weights}, and {@code outer_weights_function} reach a callee that applies
+	 * {@code np.prod} to {@code w}'s leading axis, a method for the first two and a function for the last. The read is attributed to
+	 * {@code w}, whose specification fixes that axis, so each converts with the signature, and decorated with it, each runs and matches
+	 * eager. Attributing the read to the method's own argument positions would miss {@code w} and refuse them.</li>
+	 * </ul>
+	 */
+	@Test
+	public void testNumpyOnShapeReadInMethodCalleeOfDecoratedCaller() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Set<Function> functions = this.getFunctions();
+		String signature = "[tf.TensorSpec(shape=(None, 4), dtype=tf.float32), tf.TensorSpec(shape=(4, 5), dtype=tf.float32)]";
+
+		for (String name : new String[] { "outer", "Flattener.outer_method" }) {
+			Function function = findFunction(functions, name);
+			assertEquals("`" + name + "`'s signature is withheld.",
+					Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES),
+					function.getInferredInputSignatureAbsenceReason());
+			assertEquals("`" + name + "` hybridizes bare (P1).", P1, function.getPassingPrecondition());
+		}
+
+		for (String name : new String[] { "outer_reshaped", "Flattener.outer_method_reshaped" }) {
+			Function function = findFunction(functions, name);
+			assertEquals("`" + name + "`'s signature leaves the leading axis `None`.", signature,
+					function.getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
+			assertNull("`" + name + "` does not convert.", function.getPassingPrecondition());
+			assertNotNull("`" + name + "` fails with HAS_NUMPY_CALLS_ON_PARAMETERS.", function.getStatus()
+					.getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_NUMPY_CALLS_ON_PARAMETERS.getCode()));
+		}
+
+		for (String name : new String[] { "outer_weights", "Flattener.outer_method_weights", "outer_weights_function" }) {
+			Function function = findFunction(functions, name);
+			assertEquals("`" + name + "` is emitted with a signature fixing the axis its callee reads.", signature,
+					function.getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
+			assertEquals("`" + name + "` hybridizes (P1).", P1, function.getPassingPrecondition());
+		}
+	}
+
+	/**
 	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1372 where no signature is emitted: the fixture of
 	 * {@link #testNumpyOnShapeStaticUnderEmittedSignature()}, analyzed with input-signature inference off. The bare decorator traces each
 	 * call with its own shape and doesn't relax it, so a read static in every call stays static. On TensorFlow 2.9.3, the bare decorator
