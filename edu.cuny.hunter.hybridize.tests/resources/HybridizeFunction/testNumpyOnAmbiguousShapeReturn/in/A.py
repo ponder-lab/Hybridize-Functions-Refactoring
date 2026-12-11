@@ -21,7 +21,9 @@ def tail_of_pair(tensor):
 
 
 def reduce_merged(x, w):
-    picked = prod_of(head_or_tail(x, True))
+    # One call site passes `flag` both values, so `head_or_tail` keeps both of its returns in one context. The last call's head is used.
+    for flag in (False, True):
+        picked = prod_of(head_or_tail(x, flag))
     inner = np.prod(tail_of_pair(x))
     flat = tf.reshape(x, [picked, inner])
     return tf.matmul(flat, w)

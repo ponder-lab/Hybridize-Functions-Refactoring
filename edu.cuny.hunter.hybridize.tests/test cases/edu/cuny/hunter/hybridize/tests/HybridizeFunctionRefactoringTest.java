@@ -16372,11 +16372,12 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	/**
 	 * Pins the conflict handling of interprocedural shape-descriptor propagation
 	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/756). {@code head_or_tail} returns differently-sliced shape
-	 * vectors from its two branches, so its tracked returns disagree and merge to the ambiguous descriptor, which then seeds
-	 * {@code prod_of}'s parameter across the call boundary; ambiguous provenance is unprovable, so the sink permits it
-	 * precision-favoringly. {@code tail_of_pair} returns a nested shape slice, whose narrowing is not composed, so it returns an untracked
-	 * shape and the call site falls back to the all-dimensions extractor seed, which proves the statically-shaped source safe. The function
-	 * still hybridizes. TODO: with the sound policy the ambiguous sink declines; invert when
+	 * vectors from its two branches, and its one call site, in a loop, passes its flag both values, so the engine keeps both branches in
+	 * one context rather than cutting the one a constant flag rules out. Its tracked returns disagree and merge to the ambiguous
+	 * descriptor, which then seeds {@code prod_of}'s parameter across the call boundary; ambiguous provenance is unprovable, so the sink
+	 * permits it precision-favoringly. {@code tail_of_pair} returns a nested shape slice, whose narrowing is not composed, so it returns an
+	 * untracked shape and the call site falls back to the all-dimensions extractor seed, which proves the statically-shaped source safe.
+	 * The function still hybridizes. TODO: with the sound policy the ambiguous sink declines; invert when
 	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/751 lands.
 	 */
 	@Test
@@ -17052,7 +17053,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1225: an argument the engine doesn't model is still seen
 	 * when it merges with a constant before the call. {@code pick} passes {@code reshape_to} a value that is {@code 2} on one branch and
 	 * {@code tf.shape(c)[0]}, whose points-to set is empty, on the other, so the merged argument's points-to set holds only the constant.
-	 * The phi's operands are followed, and {@code reshape_to} is refused.
+	 * The phi's operands are followed, and {@code reshape_to} is refused. The script calls {@code pick} from one call site, in a loop, with
+	 * both flags, so the engine keeps both of its branches in one context rather than cutting the one a constant flag rules out.
 	 */
 	@Test
 	public void testShapeValueAcrossBoundaryUnmodeledArgumentPhi() throws Exception {
@@ -17063,7 +17065,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1225: an argument the engine doesn't model is still seen
 	 * when a callee's returns merge it with a constant. {@code count} returns {@code 2} or {@code tf.shape(c)[0]}, whose points-to set is
 	 * empty, so its result's points-to set holds only the constant. The callee's returns are followed, and {@code reshape_to}, which
-	 * {@code pick} passes the result, is refused.
+	 * {@code pick} passes the result, is refused. The script calls {@code pick} from one call site, in a loop, with both flags, so the
+	 * engine keeps both of {@code count}'s returns in one context rather than cutting the one a constant flag rules out.
 	 */
 	@Test
 	public void testShapeValueAcrossBoundaryUnmodeledArgumentReturn() throws Exception {
