@@ -108,19 +108,24 @@ import com.ibm.wala.util.intset.OrdinalSet;
  * or of a program function it reaches, that is control dependent, transitively, on a branch or loop condition that can differ between
  * traces, and the branch decides whether the callee is first called: a trace can reach the branch without calling the callee, and an arm of
  * it leads to the exit without calling it either. The calls of one callee object are taken together, so a layer called on both arms of a
- * branch, or before it, isn't first called under it. Only the paths that return normally count, since a trace that raises keeps no graph;
- * but a call in an exception handler that returns normally is refused, since a retrace whose protected code raises first calls it. The
- * condition takes the same path on every trace when the engine shows it, as one constant in every context or a tensor in every context
- * (AutoGraph traces both arms of a tensor's branch), or when it is built only from constants, the receiver, fields written only while their
- * objects are set up in {@code __init__} or a layer's {@code build}, operators over these, a loop over such an iterable, such as
- * {@code self.blocks}, and {@code range} or {@code len} of them, followed back through the IR's def-use chains. A tensor in one context or
- * call and a Python value in another is a mix, which varies. Anything else, such as a parameter, a field another method rebinds, another
- * call's result, or a value the walk can't trace, may vary, and the method is refused. A layer chosen by data rather than by control counts
- * too: a call whose callee value may be more than one layer is refused unless a phi merges them under branches that are fixed so, as
- * {@code (self.a if flag else self.b)(x)} is refused for a parameter {@code flag}. One layer through a local alias is one value. One
- * allocation that may make several layers, as a comprehension does, counts as several unless a fixed key selects one, as in
- * {@code self.blocks[0]}; {@code self.blocks[i]} for a varying {@code i} is refused, in the method or in a function it calls. The receiver
- * choosing, as {@code self.d} does in a class constructed twice, is fixed, since each instance traces its own function.</li>
+ * branch, or before it, isn't first called under it. The engine may cut, per calling context, the arm a guard rules out
+ * (https://github.com/wala/ML/issues/1256), but a decorated function's traces span its contexts, so a call's targets and callee objects are
+ * read over every node of its function that a trace of the same function object may run, the nodes reached from the decorated function's
+ * nodes for one receiver and sharing the node's own receiver ({@link #getContexts(CGNode, Set, Map)}): a call that has no callee in a
+ * context whose guard rules its arm out still groups with the same call's callees in another. Only the paths that return normally count,
+ * since a trace that raises keeps no graph; but a call in an exception handler that returns normally is refused, since a retrace whose
+ * protected code raises first calls it. The condition takes the same path on every trace when the engine shows it, as one constant in every
+ * context or a tensor in every context (AutoGraph traces both arms of a tensor's branch), or when it is built only from constants, the
+ * receiver, fields written only while their objects are set up in {@code __init__} or a layer's {@code build}, operators over these, a loop
+ * over such an iterable, such as {@code self.blocks}, and {@code range} or {@code len} of them, followed back through the IR's def-use
+ * chains. A tensor in one context or call and a Python value in another is a mix, which varies. Anything else, such as a parameter, a field
+ * another method rebinds, another call's result, or a value the walk can't trace, may vary, and the method is refused. A layer chosen by
+ * data rather than by control counts too: a call whose callee value may be more than one layer is refused unless a phi merges them under
+ * branches that are fixed so, as {@code (self.a if flag else self.b)(x)} is refused for a parameter {@code flag}, even when each call
+ * passes a constant, so that each context's callee value is one layer, since the contexts together make it two. One layer through a local
+ * alias is one value. One allocation that may make several layers, as a comprehension does, counts as several unless a fixed key selects
+ * one, as in {@code self.blocks[0]}; {@code self.blocks[i]} for a varying {@code i} is refused, in the method or in a function it calls.
+ * The receiver choosing, as {@code self.d} does in a class constructed twice, is fixed, since each instance traces its own function.</li>
  * <li>{@link LayerBuildShape#COLLIDING_NAMES}: decorating the method names the variables built in its trace without the scopes of the
  * receiver and the layers enclosing it, so two sublayers that carry the same name build variables with the same names, and a save keyed by
  * name, such as to HDF5, fails or mixes weights (issue 1172). The method is refused only when a run reaching it may save or load weights by
@@ -354,6 +359,9 @@ class LayerBuildAnalysis {
 
 	/** Whether each node may run more than once, memoized; a node being decided reads as running more than once, as recursion may. */
 	private final Map<CGNode, Boolean> runsMoreThanOnce = new HashMap<>();
+
+	/** The objects each node's receiver may be ({@link #getReceivers(CGNode)}), memoized. */
+	private final Map<CGNode, Set<InstanceKey>> receiverObjects = new HashMap<>();
 
 	/** The pointer keys the tensor-type analysis types as tensors, which the engine publishes ({@link Util#computeTensorTypedOrigins}). */
 	private final Map<PointerKey, Set<TensorOrigin>> tensorTypedKeys;
@@ -771,6 +779,7 @@ class LayerBuildAnalysis {
 	 */
 	private Optional<Verdict> findConditionalBuild(Set<CGNode> nodes, Set<CGNode> traced, boolean method) {
 		Map<CGNode, Set<Integer>> varying = this.getVaryingParameters(nodes, traced, method);
+		Map<CGNode, Set<CGNode>> roots = this.getTraceRoots(nodes);
 
 		for (CGNode node : traced) {
 			// Only program code: a summary's branches, such as `__call__`'s test of whether the layer is built, are the engine's model.
@@ -782,10 +791,14 @@ class LayerBuildAnalysis {
 			if (ir == null)
 				continue;
 
+			// The engine may cut, per context, the arm a guard rules out, so a call's facts are read over the contexts a trace of the
+			// same function object may run.
+			Set<CGNode> contexts = this.getContexts(node, nodes, roots);
 			List<CallSiteReference> sites = new ArrayList<>();
 
 			for (CallSiteReference site : Iterator2Iterable.make(ir.iterateCallSites()))
-				if (this.callGraph.getPossibleTargets(node, site).stream().anyMatch(this::reachesAddWeight))
+				if (contexts.stream()
+						.anyMatch(context -> this.callGraph.getPossibleTargets(context, site).stream().anyMatch(this::reachesAddWeight)))
 					sites.add(site);
 
 			if (sites.isEmpty())
@@ -807,7 +820,8 @@ class LayerBuildAnalysis {
 			}
 
 			// The blocks calling each callee object, since a layer is first called by whichever of its calls a trace reaches first. A call
-			// whose callee the engine can't name is its own group.
+			// groups by its callees in every context, so one in an arm a context's guard rules out still groups with the calls of the
+			// layer it calls in another. A call whose callee the engine names in no context is its own group.
 			Map<Object, Set<ISSABasicBlock>> callingBlocks = new LinkedHashMap<>();
 			Map<Object, SSAAbstractInvokeInstruction> firstCalls = new HashMap<>();
 
@@ -834,7 +848,8 @@ class LayerBuildAnalysis {
 								+ " calls a layer passed to it, which may differ on a retrace"));
 
 					// A callee chosen among several layers by a value that may differ between traces may first call one on a retrace.
-					if (!this.isSelectedFixedly(node, call.getUse(0), ir, cfg, controlDependence, nodes.contains(node), new HashSet<>()))
+					if (!this.isSelectedFixedly(node, contexts, call.getUse(0), ir, cfg, controlDependence, nodes.contains(node),
+							new HashSet<>()))
 						return Optional.of(new Verdict(LayerBuildShape.FIRST_CALL_ON_RETRACE,
 								"its call at " + describePosition(node, call) + " may call a different layer on a retrace"));
 
@@ -848,7 +863,7 @@ class LayerBuildAnalysis {
 						return Optional.of(new Verdict(LayerBuildShape.FIRST_CALL_ON_RETRACE,
 								"its call at " + describePosition(node, call) + " may pass a different receiver on a retrace"));
 
-					for (Object callee : this.getCallees(node, call)) {
+					for (Object callee : this.getCallees(contexts, call)) {
 						callingBlocks.computeIfAbsent(callee, k -> new LinkedHashSet<>()).add(block);
 						firstCalls.putIfAbsent(callee, call);
 					}
@@ -877,15 +892,18 @@ class LayerBuildAnalysis {
 
 	/**
 	 * True iff {@code callee}, a call's callee value, calls the same layer on every trace: the engine allocates at most one object it may
-	 * be, a layer or another, such as a bound method of an object holding one, told apart by allocating node, and not several, or it is
-	 * read by a fixed selection ({@link #isReadFixedly(CGNode, int)}), or it merges several at a phi whose choosing branches are fixed
-	 * ({@link #varies(CGNode, ISSABasicBlock, IR)}) and each of whose operands is selected fixedly in turn, or it reads a field only set up
-	 * ({@link #readsSetUpField(CGNode, int)}), or, in the function itself, a variable that the function enclosing it binds once
-	 * ({@link #readsEnclosingBinding(CGNode, int)}). A value that may be several layers and that no phi selects, such as an element holding
-	 * several, or a field another method rebinds, has no selecting value the engine shows fixed, so it isn't. A single layer called through
-	 * a local alias is the same value and is.
+	 * be over {@code contexts} ({@link #getContexts(CGNode, Set, Map)}), a layer or another, such as a bound method of an object holding
+	 * one, told apart by allocating node, and not several, or it is read by a fixed selection ({@link #isReadFixedly(CGNode, int)}), or it
+	 * merges several at a phi whose choosing branches are fixed ({@link #varies(CGNode, ISSABasicBlock, IR)}) and each of whose operands is
+	 * selected fixedly in turn, or it reads a field only set up ({@link #readsSetUpField(CGNode, int)}), or, in the function itself, a
+	 * variable that the function enclosing it binds once ({@link #readsEnclosingBinding(CGNode, int)}). A value that may be several layers
+	 * and that no phi selects, such as an element holding several, or a field another method rebinds, has no selecting value the engine
+	 * shows fixed, so it isn't. A single layer called through a local alias is the same value and is. The objects are read over every
+	 * context because the engine may cut, per context, the arm a guard rules out: {@code (self.a if flag else self.b)(x)} with {@code flag}
+	 * constant at each call is one layer in each context but two across them, and goes to the check of its phi's branch.
 	 *
 	 * @param node The node of {@code callee}.
+	 * @param contexts The nodes whose objects for {@code callee} are read, {@code node} among them.
 	 * @param callee A value number of {@code node}.
 	 * @param ir The node's IR.
 	 * @param cfg The node's control-flow graph, without exceptional edges.
@@ -894,7 +912,7 @@ class LayerBuildAnalysis {
 	 * @param seen The values already visited, along a cycle of phis.
 	 * @return True iff the value is one layer on every trace.
 	 */
-	private boolean isSelectedFixedly(CGNode node, int callee, IR ir, PrunedCFG<SSAInstruction, ISSABasicBlock> cfg,
+	private boolean isSelectedFixedly(CGNode node, Set<CGNode> contexts, int callee, IR ir, PrunedCFG<SSAInstruction, ISSABasicBlock> cfg,
 			ControlDependenceGraph<ISSABasicBlock> controlDependence, boolean own, Set<Integer> seen) {
 		if (!seen.add(callee))
 			return true;
@@ -904,8 +922,7 @@ class LayerBuildAnalysis {
 
 		// Every object the callee may be, not only a layer: the call reaches `add_weight`, so a bound method of a plain object holding a
 		// layer, such as `self.heads[i].run`, selects the layer as well.
-		for (InstanceKey instanceKey : this.getPointerAnalysis()
-				.getPointsToSet(this.getPointerAnalysis().getHeapModel().getPointerKeyForLocal(node, callee))) {
+		for (InstanceKey instanceKey : this.getPointsToSet(contexts, callee)) {
 			AllocationSiteInNode site = findAllocationSiteInNode(instanceKey);
 
 			if (site == null) {
@@ -917,7 +934,9 @@ class LayerBuildAnalysis {
 				return false;
 			}
 
-			allocators.add(site.getNode());
+			// An object the function itself allocates, such as a function it defines, is allocated afresh by each trace, whichever context
+			// allocates it, so the contexts count as one allocator.
+			allocators.add(contexts.contains(site.getNode()) ? node : site.getNode());
 			several |= this.mayBeSeveral(instanceKey);
 		}
 
@@ -957,7 +976,7 @@ class LayerBuildAnalysis {
 				return false;
 
 		for (int i = 0; i < phi.getNumberOfUses(); i++)
-			if (!this.isSelectedFixedly(node, phi.getUse(i), ir, cfg, controlDependence, own, seen))
+			if (!this.isSelectedFixedly(node, contexts, phi.getUse(i), ir, cfg, controlDependence, own, seen))
 				return false;
 
 		return true;
@@ -1532,14 +1551,145 @@ class LayerBuildAnalysis {
 	 * @return The callee objects, or the call when the engine names none.
 	 */
 	private Set<Object> getCallees(CGNode node, SSAAbstractInvokeInstruction call) {
-		Set<Object> ret = new LinkedHashSet<>();
-		this.getPointerAnalysis().getPointsToSet(this.getPointerAnalysis().getHeapModel().getPointerKeyForLocal(node, call.getUse(0)))
-				.forEach(ret::add);
+		return this.getCallees(Set.of(node), call);
+	}
+
+	/**
+	 * The objects {@code call} may call in any of {@code contexts}, as the points-to sets of its callee value give them, or the call itself
+	 * when those sets are all empty.
+	 *
+	 * @param contexts Nodes of the function of {@code call} ({@link #getContexts(CGNode, Set, Map)}).
+	 * @param call A call.
+	 * @return The callee objects, or the call when the engine names none in any context.
+	 */
+	private Set<Object> getCallees(Set<CGNode> contexts, SSAAbstractInvokeInstruction call) {
+		Set<Object> ret = new LinkedHashSet<>(this.getPointsToSet(contexts, call.getUse(0)));
 
 		if (ret.isEmpty())
 			ret.add(call);
 
 		return ret;
+	}
+
+	/**
+	 * The objects {@code value} may be in any of {@code contexts}, nodes of one function, which share its value numbers.
+	 *
+	 * @param contexts Nodes of one function.
+	 * @param value A value number of the function.
+	 * @return The union of the value's points-to sets over the nodes.
+	 */
+	private Set<InstanceKey> getPointsToSet(Set<CGNode> contexts, int value) {
+		Set<InstanceKey> ret = new LinkedHashSet<>();
+
+		for (CGNode context : contexts)
+			this.getPointerAnalysis().getPointsToSet(this.getPointerAnalysis().getHeapModel().getPointerKeyForLocal(context, value))
+					.forEach(ret::add);
+
+		return ret;
+	}
+
+	/**
+	 * The nodes of the function of {@code nodes} from which each node a trace runs is reached: for each of {@code nodes}, the nodes its own
+	 * trace runs ({@link #getTracedNodes(Set)}).
+	 *
+	 * @param nodes The function's nodes.
+	 * @return Each traced node, mapped to the function's nodes whose traces run it.
+	 */
+	private Map<CGNode, Set<CGNode>> getTraceRoots(Set<CGNode> nodes) {
+		Map<CGNode, Set<CGNode>> ret = new HashMap<>();
+
+		for (CGNode root : nodes)
+			for (CGNode node : this.getTracedNodes(Set.of(root)))
+				ret.computeIfAbsent(node, k -> new HashSet<>()).add(root);
+
+		return ret;
+	}
+
+	/**
+	 * The contexts of {@code node}'s function that a trace of the same function object may run: {@code node} and the nodes of its function
+	 * that may share its receiver and that a trace from a node of the decorated function sharing a receiver with one reaching {@code node}
+	 * runs. The engine gives a function a node per calling context and may cut, per context, the arm a guard rules out
+	 * (https://github.com/wala/ML/issues/1256), so a branch on a flag that is constant at each call contributes only its taken arm in each
+	 * node, while a decorated function's traces span its contexts. Whether a call may first call a layer is therefore read over these
+	 * nodes, not one at a time. Receivers stay apart, both the decorated method's and those of the methods its trace reaches: each instance
+	 * traces its own function, so a node whose receiver may be none of the objects another's may be runs in other traces, and so do the
+	 * nodes only such a node reaches, such as those of a function each instance's method defines. A node whose receiver the engine can't
+	 * show to be one of its method's own instances ({@link #isReceiver(CGNode, int)}), and every node of a function that is no method, may
+	 * share any.
+	 *
+	 * @param node A program node a trace runs.
+	 * @param nodes The decorated function's nodes.
+	 * @param roots Each traced node, mapped to the function's nodes whose traces run it ({@link #getTraceRoots(Set)}).
+	 * @return The nodes whose facts for {@code node}'s values a trace may meet, {@code node} among them.
+	 */
+	private Set<CGNode> getContexts(CGNode node, Set<CGNode> nodes, Map<CGNode, Set<CGNode>> roots) {
+		// The decorated function's nodes that a trace running `node` may share a function object with.
+		Set<CGNode> peers = new HashSet<>();
+
+		for (CGNode root : roots.getOrDefault(node, Set.of()))
+			for (CGNode other : nodes)
+				if (this.mayShareReceiver(root, other))
+					peers.add(other);
+
+		Set<CGNode> ret = new LinkedHashSet<>(List.of(node));
+
+		for (CGNode context : this.callGraph.getNodes(node.getMethod().getReference()))
+			if (this.mayShareReceiver(node, context) && !Collections.disjoint(roots.getOrDefault(context, Set.of()), peers))
+				ret.add(context);
+
+		return ret;
+	}
+
+	/**
+	 * True iff {@code node} and {@code other} may run with the same receiver: either has no receiver the engine shows
+	 * ({@link #getReceivers(CGNode)}), or the objects their receivers may be overlap.
+	 *
+	 * @param node A node.
+	 * @param other Another node.
+	 * @return True iff the nodes may share a receiver.
+	 */
+	private boolean mayShareReceiver(CGNode node, CGNode other) {
+		Set<InstanceKey> receivers = this.getReceivers(node);
+		Set<InstanceKey> others = this.getReceivers(other);
+		return receivers.isEmpty() || others.isEmpty() || !Collections.disjoint(receivers, others);
+	}
+
+	/**
+	 * The objects the receiver of {@code node}, a method, may be, when its second parameter slot holds the method's receiver
+	 * ({@link #isReceiver(CGNode, int)}), memoized.
+	 *
+	 * @param node A node.
+	 * @return The receiver's objects, or an empty set if the node has none the engine shows.
+	 */
+	private Set<InstanceKey> getReceivers(CGNode node) {
+		Set<InstanceKey> ret = this.receiverObjects.get(node);
+
+		if (ret == null) {
+			ret = this.computeReceivers(node);
+			this.receiverObjects.put(node, ret);
+		}
+
+		return ret;
+	}
+
+	/**
+	 * Computes {@link #getReceivers(CGNode)}.
+	 *
+	 * @param node A node.
+	 * @return The receiver's objects, or an empty set if the node has none the engine shows.
+	 */
+	private Set<InstanceKey> computeReceivers(CGNode node) {
+		IR ir = node.getIR();
+
+		if (ir == null)
+			return Set.of();
+
+		int[] parameters = ir.getSymbolTable().getParameterValueNumbers();
+
+		if (parameters.length < 2 || !this.isReceiver(node, parameters[1]))
+			return Set.of();
+
+		return this.getPointsToSet(Set.of(node), parameters[1]);
 	}
 
 	/**
