@@ -17375,6 +17375,28 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374 on the form of {@code Gpt2.call} in
+	 * gpt-2-tensorflow2.0: {@code Model.call} computes {@code 1} when {@code past} is {@code None} and {@code tf.shape(past)[-2]}
+	 * otherwise, and passes it to {@code PositionEmbedding.call}, which gives it to {@code tf.range}. The script calls the model once
+	 * without {@code past} and once with it, and the engine cuts, per calling context, the arm a guard rules out
+	 * (https://github.com/wala/ML/issues/1256), so the call {@code tf.shape(past)} has no callee in the context of the first call. The walk
+	 * skips that arm; read as an unresolved call, it would pass {@code past}'s value on to {@code tf.range}'s operand. Measured on
+	 * TensorFlow 2.9.3, {@code Model.call} with a bare {@code tf.function} gives the same values and shapes as eager on both calls, and a
+	 * traced caller sees its static shape. {@code PositionEmbedding.call}, whose parameter receives the shape value, is still refused.
+	 */
+	@Test
+	public void testShapeValueAcrossBoundaryDeferredArm() throws Exception {
+		Set<Function> functions = this.getFunctions();
+
+		Function call = findFunction(functions, "Model.call");
+		assertFalse("`Model.call` passes no shape value across its boundary.", call.getPassesShapeValueAcrossBoundary());
+		assertEquals("`Model.call` hybridizes (P1).", P1, call.getPassingPrecondition());
+		assertTrue("`Model.call` is converted.", call.getTransformations().contains(CONVERT_TO_HYBRID));
+
+		assertPassesShapeValueAcrossBoundary(functions, "PositionEmbedding.call");
+	}
+
+	/**
 	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1225's single-node path, which
 	 * {@link #testShapeValueAcrossBoundaryUnmodeledArgument()} no longer reaches
 	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1343). {@code forward} is called with {@code 2} and with
