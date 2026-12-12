@@ -12800,9 +12800,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		}
 
 		// On Ariadne 0.52.125, `max` with one positional argument has a summary that returns an element of it, here `x`
-		// (https://github.com/wala/ML/issues/1129), so the scan finds a tensor-typed result at the call. The summary doesn't call `key`.
-		// The
-		// unresolved-call check runs only when no tensor op is found.
+		// (https://github.com/wala/ML/issues/1129), so the scan finds a tensor-typed result at the call. The summary doesn't call
+		// `key`. The unresolved-call check runs only when no tensor op is found.
 		Function keyed = getFunction("keyed");
 		assertTrue("The scan finds a tensor-typed result at `keyed`'s `max` call.", keyed.getHasTensorComputation());
 		assertFalse("The unresolved-call check isn't reached for `keyed`.", keyed.isTensorComputationUnresolved());
