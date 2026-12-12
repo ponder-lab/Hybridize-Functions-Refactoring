@@ -2706,13 +2706,11 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 	/**
 	 * {@link #testReconfigurePreserveCountMismatch()} with its original fixture, whose {@code f} returns {@code t} unchanged when
-	 * {@code training} is {@code False}, which its only call leaves it. Pinned to what Ariadne 0.52.124 gives: the signature is left
-	 * unchanged with the warning that the signatures cannot be compared, and {@code f} fails HAS_NO_PRIMITIVE_PARAMETERS. On Ariadne's
-	 * master (wala/ML 992caae3e), which cuts, per calling context, the arm a guard rules out (https://github.com/wala/ML/issues/1256),
-	 * {@code f} performs no tensor computation in its only context, so the warning isn't reached, and it fails HAS_SUPPLIED_INPUT_SIGNATURE
-	 * instead. The outcome is unchanged: no transformation, and the signature left as supplied. This form, a constant flag at the call, is
-	 * the realistic one under that cutting, so the pin keeps a per-context gap in the #808 comparison visible. TODO: It fails on purpose at
-	 * the Ariadne bump that brings that change, and is then advanced deliberately.
+	 * {@code training} is {@code False}, which its only call leaves it. The engine cuts, per calling context, the arm a guard rules out
+	 * (https://github.com/wala/ML/issues/1256), so {@code f} performs no tensor computation in its only context, the warning that the
+	 * signatures cannot be compared isn't reached, and {@code f} fails HAS_SUPPLIED_INPUT_SIGNATURE. The outcome is the one the warning
+	 * gave: no transformation, and the signature left as supplied. This form, a constant flag at the call, is the realistic one under that
+	 * cutting, so the pin keeps a per-context gap in the #808 comparison visible.
 	 */
 	@Test
 	public void testReconfigurePreserveCountMismatchPerCall() throws Exception {
@@ -2726,9 +2724,9 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertTrue("The supplied signature remains modeled and untouched.",
 				f.getHybridizationParameters().getSuppliedInputSignature().isPresent());
 
-		boolean found = Arrays.stream(f.getStatus().getEntries())
-				.anyMatch(e -> e.isWarning() && e.getMessage().contains("cannot be compared parameter by parameter"));
-		assertTrue("Expected a warning that the signatures cannot be compared.", found);
+		assertTrue("The warning that the signatures cannot be compared isn't reached.", Arrays.stream(f.getStatus().getEntries())
+				.noneMatch(e -> e.isWarning() && e.getMessage().contains("cannot be compared parameter by parameter")));
+		assertNotNull("`f` fails HAS_SUPPLIED_INPUT_SIGNATURE.", f.getEntryMatchingFailure(HAS_SUPPLIED_INPUT_SIGNATURE));
 
 		assertNull("A count mismatch does not claim that a call violates the signature.",
 				f.getEntryMatchingFailure(SUPPLIED_INPUT_SIGNATURE_DISAGREES_WITH_CALLS));
@@ -12793,13 +12791,21 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		}
 
 		// Calls that read like builtins but are bound otherwise, or that call a function argument, may compute tensors.
-		for (String name : new String[] { "make.step", "rebound", "global_rebound", "mapped", "keyed", "sorted_keyed", "global_keyed",
+		for (String name : new String[] { "make.step", "rebound", "global_rebound", "mapped", "sorted_keyed", "global_keyed",
 				"sorted_in_place" }) {
 			Function kept = getFunction(name);
 			assertFalse("The scan finds no tensor op in `" + name + "`.", kept.getHasTensorComputation());
 			assertTrue("`" + name + "` has a call that may compute tensors.", kept.isTensorComputationUnresolved());
 			assertFalse("`" + name + "` is not de-hybridized.", kept.getTransformations().contains(CONVERT_TO_EAGER));
 		}
+
+		// On Ariadne 0.52.125, `max` with one positional argument has a summary that returns an element of it, here `x`
+		// (https://github.com/wala/ML/issues/1129), so the scan finds a tensor-typed result at the call. The summary doesn't call
+		// `key`. The unresolved-call check runs only when no tensor op is found.
+		Function keyed = getFunction("keyed");
+		assertTrue("The scan finds a tensor-typed result at `keyed`'s `max` call.", keyed.getHasTensorComputation());
+		assertFalse("The unresolved-call check isn't reached for `keyed`.", keyed.isTensorComputationUnresolved());
+		assertFalse("`keyed` is not de-hybridized.", keyed.getTransformations().contains(CONVERT_TO_EAGER));
 
 		Function eager = getFunction("opaque_eager");
 		assertFalse("`opaque_eager` is eager.", eager.isHybrid());
@@ -15866,9 +15872,9 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertNotNull("`reversed_param` fails with HAS_TENSOR_PARAMETER_ITERATION.", reversedParam.getStatus()
 				.getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_TENSOR_PARAMETER_ITERATION.getCode()));
 
-		// Since Ariadne 0.52.124, `min` and `max` have summaries, so a call with a sole argument has a target and its iteration is seen
-		// (https://github.com/wala/ML/issues/1129).
-		for (String identifier : List.of("min_param", "max_param")) {
+		// Since Ariadne 0.52.124, `min` and `max` have summaries, and since 0.52.125, `tuple`, `any` and `all` do, so a call with a sole
+		// argument has a target and its iteration is seen (https://github.com/wala/ML/issues/1129).
+		for (String identifier : List.of("min_param", "max_param", "tuple_param", "any_param", "all_param")) {
 			Function function = getFunction(identifier);
 			assertTrue("`" + identifier + "` iterates its tensor parameter through a builtin that iterates it.",
 					function.getHasTensorParameterIteration());
@@ -15876,12 +15882,6 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 			assertNotNull("`" + identifier + "` fails with HAS_TENSOR_PARAMETER_ITERATION.", function.getStatus()
 					.getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_TENSOR_PARAMETER_ITERATION.getCode()));
 		}
-
-		// TODO: Expect HAS_TENSOR_PARAMETER_ITERATION once the engine summarizes these builtins, so that their calls have targets:
-		// https://github.com/wala/ML/issues/1129.
-		for (String identifier : List.of("tuple_param", "any_param", "all_param"))
-			assertFalse("`" + identifier + "`'s builtin call has no target yet, so its iteration is not seen.",
-					getFunction(identifier).getHasTensorParameterIteration());
 
 		Function sortedParam = getFunction("sorted_param");
 		assertFalse("`sorted_param` passes its tensor parameter to `sorted`, which AutoGraph converts.",
@@ -16606,20 +16606,19 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 	/**
 	 * {@link #testNumpyOnAmbiguousShapeReturn()} with its original fixture, which calls {@code head_or_tail(x, True)} with a constant flag.
-	 * Pinned to what Ariadne 0.52.124 gives, which keeps both of {@code head_or_tail}'s returns, so they merge to the ambiguous descriptor
-	 * and {@code reduce_merged} hybridizes. On Ariadne's master (wala/ML 992caae3e), which cuts, per calling context, the arm a guard rules
-	 * out (https://github.com/wala/ML/issues/1256), {@code head_or_tail} keeps only its head in that call's context, and
-	 * {@code reduce_merged} is refused with HAS_NUMPY_CALLS_ON_PARAMETERS. This form, a constant flag at the call, is the realistic one
-	 * under that cutting, so the pin keeps a per-context gap in the shape-descriptor analysis visible. TODO: It fails on purpose at the
-	 * Ariadne bump that brings that change, and is then advanced deliberately, per
-	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1372.
+	 * The engine cuts, per calling context, the arm a guard rules out (https://github.com/wala/ML/issues/1256), so {@code head_or_tail}
+	 * keeps only its head in that call's context, its returns don't merge to the ambiguous descriptor, and {@code reduce_merged} is refused
+	 * with HAS_NUMPY_CALLS_ON_PARAMETERS. This form, a constant flag at the call, is the realistic one under that cutting, so the pin keeps
+	 * a per-context gap in the shape-descriptor analysis visible.
 	 */
 	@Test
 	public void testNumpyOnAmbiguousShapeReturnPerCall() throws Exception {
 		Function reduce = getFunction("reduce_merged");
-		assertFalse("`reduce_merged`'s numpy consumes an ambiguously-merged shape, permitted precision-favoringly, and an untracked"
-				+ " nested slice recovered by the extractor seed.", reduce.getHasNumpyCallsOnParameters());
-		assertEquals("`reduce_merged` still hybridizes (P1).", P1, reduce.getPassingPrecondition());
+		assertTrue("`reduce_merged`'s numpy consumes its parameter's head, which no longer merges to the ambiguous descriptor.",
+				reduce.getHasNumpyCallsOnParameters());
+		assertNull("`reduce_merged` must not pass a precondition.", reduce.getPassingPrecondition());
+		assertNotNull("`reduce_merged` fails with HAS_NUMPY_CALLS_ON_PARAMETERS.",
+				reduce.getStatus().getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_NUMPY_CALLS_ON_PARAMETERS.getCode()));
 	}
 
 	/**
@@ -17302,21 +17301,19 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 	/**
 	 * {@link #testShapeValueAcrossBoundaryUnmodeledArgumentPhi()} with its original fixture, which calls {@code pick} from two call sites,
-	 * passing {@code True} at one and {@code False} at the other. Pinned to what Ariadne 0.52.124 gives: {@code reshape_to} is refused with
-	 * PASSES_SHAPE_VALUE_ACROSS_BOUNDARY. On Ariadne's master (wala/ML 992caae3e), which cuts, per calling context, the arm a guard rules
-	 * out (https://github.com/wala/ML/issues/1256), {@code pick} keeps only {@code 2} in the context of the call passing {@code True}, so
-	 * {@code reshape_to} has a primitive parameter and is refused with HAS_PRIMITIVE_PARAMETERS before the shape check runs, and
-	 * {@code pick}, which hybridizes on 0.52.124, is falsely refused with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY. This form, a constant flag at
-	 * each call, is the realistic one under that cutting, so the pin keeps a per-context gap in the #1225 analysis visible. TODO: It fails
-	 * on purpose at the Ariadne bump that brings that change, and is then advanced deliberately, per
-	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374. The assertions on {@code pick}
-	 * ({@link #assertPickHybridizes(Set)}) are the ones the fix of that issue must restore.
+	 * passing {@code True} at one and {@code False} at the other. The engine cuts, per calling context, the arm a guard rules out
+	 * (https://github.com/wala/ML/issues/1256), so {@code pick} keeps only {@code 2} in the context of the call passing {@code True}, and
+	 * {@code reshape_to}, which receives that Python {@code int} there and the shape tensor in the other context, has a primitive parameter
+	 * and is refused with HAS_PRIMITIVE_PARAMETERS before the shape check runs. TODO: {@code pick}, which hybridizes on Ariadne 0.52.124,
+	 * is falsely refused with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY: the call {@code tf.shape(c)} in the arm the engine rules out has no
+	 * callee in that context, so it reads as an unresolved call passing {@code c}'s value on
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374).
 	 */
 	@Test
 	public void testShapeValueAcrossBoundaryUnmodeledArgumentPhiPerCall() throws Exception {
 		Set<Function> functions = this.getFunctions();
-		assertPickHybridizes(functions);
-		assertPassesShapeValueAcrossBoundary(functions, "reshape_to");
+		assertPassesShapeValueAcrossBoundary(functions, "pick");
+		assertReshapeToHasPrimitiveParameter(functions);
 	}
 
 	/**
@@ -17333,35 +17330,33 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 	/**
 	 * {@link #testShapeValueAcrossBoundaryUnmodeledArgumentReturn()} with its original fixture, which calls {@code pick} from two call
-	 * sites, passing {@code True} at one and {@code False} at the other. Pinned to what Ariadne 0.52.124 gives: {@code reshape_to} is
-	 * refused with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY. On Ariadne's master (wala/ML 992caae3e), which cuts, per calling context, the arm a
-	 * guard rules out (https://github.com/wala/ML/issues/1256), {@code count} returns only {@code 2} in the context of the call passing
-	 * {@code True}, so {@code reshape_to} has a primitive parameter and is refused with HAS_PRIMITIVE_PARAMETERS before the shape check
-	 * runs, and {@code pick}, which hybridizes on 0.52.124, is falsely refused with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY. This form, a
-	 * constant flag at each call, is the realistic one under that cutting, so the pin keeps a per-context gap in the #1225 analysis
-	 * visible. TODO: It fails on purpose at the Ariadne bump that brings that change, and is then advanced deliberately, per
-	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374. The assertions on {@code pick}
-	 * ({@link #assertPickHybridizes(Set)}) are the ones the fix of that issue must restore.
+	 * sites, passing {@code True} at one and {@code False} at the other. The engine cuts, per calling context, the arm a guard rules out
+	 * (https://github.com/wala/ML/issues/1256), so {@code count} returns only {@code 2} in the context of the call passing {@code True},
+	 * and {@code reshape_to}, which receives that Python {@code int} there and the shape tensor in the other context, has a primitive
+	 * parameter and is refused with HAS_PRIMITIVE_PARAMETERS before the shape check runs. TODO: {@code pick}, which hybridizes on Ariadne
+	 * 0.52.124, is falsely refused with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY: the call {@code tf.shape(c)} in the arm the engine rules out in
+	 * {@code count} has no callee in that context, so it reads as an unresolved call passing {@code c}'s value on
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374).
 	 */
 	@Test
 	public void testShapeValueAcrossBoundaryUnmodeledArgumentReturnPerCall() throws Exception {
 		Set<Function> functions = this.getFunctions();
-		assertPickHybridizes(functions);
-		assertPassesShapeValueAcrossBoundary(functions, "reshape_to");
+		assertPassesShapeValueAcrossBoundary(functions, "pick");
+		assertReshapeToHasPrimitiveParameter(functions);
 	}
 
 	/**
-	 * Asserts that {@code pick} hybridizes, as on Ariadne 0.52.124: it passes P1, is converted, and isn't refused with
-	 * PASSES_SHAPE_VALUE_ACROSS_BOUNDARY (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374).
+	 * Asserts that {@code reshape_to} has a primitive parameter and is refused with HAS_PRIMITIVE_PARAMETERS, so the shape check isn't run
+	 * on it.
 	 *
 	 * @param functions The functions under analysis.
 	 */
-	private static void assertPickHybridizes(Set<Function> functions) {
-		Function pick = findFunction(functions, "pick");
-		assertEquals("`pick` hybridizes (P1).", P1, pick.getPassingPrecondition());
-		assertTrue("`pick` is converted.", pick.getTransformations().contains(CONVERT_TO_HYBRID));
-		assertNull("`pick` doesn't fail with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY.", pick.getStatus().getEntryMatchingCode(Function.PLUGIN_ID,
-				PreconditionFailure.PASSES_SHAPE_VALUE_ACROSS_BOUNDARY.getCode()));
+	private static void assertReshapeToHasPrimitiveParameter(Set<Function> functions) {
+		Function reshapeTo = findFunction(functions, "reshape_to");
+		assertTrue("`reshape_to` has a primitive parameter.", reshapeTo.getHasPrimitiveParameter());
+		assertNotNull("`reshape_to` fails HAS_PRIMITIVE_PARAMETERS.", reshapeTo.getEntryMatchingFailure(HAS_PRIMITIVE_PARAMETERS));
+		assertNull("`reshape_to` must not pass a precondition.", reshapeTo.getPassingPrecondition());
+		assertNull("The check isn't run on `reshape_to`.", reshapeTo.getPassesShapeValueAcrossBoundary());
 	}
 
 	/**
@@ -19538,9 +19533,9 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * shape of its {@code local_*} twin, whose number {@code A.py} binds itself: int32 from {@code tf.constant}, and int64 from
 	 * {@code np.array}, {@code np.full} and {@code np.append}.
 	 * <p>
-	 * TODO: The engine gives a value that a module binds by assignment no value where another module reads it
-	 * (https://github.com/wala/ML/issues/1243), so each {@code imported_*} tensor has an unknown dtype, and no input signature is inferred
-	 * for a function receiving one. Expect what the {@code local_*} twin reads once a release carries a fix.
+	 * The engine writes a value that a module binds by assignment as a field of the module object, which another module's import reads
+	 * (https://github.com/wala/ML/issues/1243), so each {@code imported_*} tensor reads what its {@code local_*} twin does, and an input
+	 * signature is inferred for each function appending to an array.
 	 */
 	@Test
 	public void testImportedModuleValueDtype() throws Exception {
@@ -19558,19 +19553,21 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertEquals("Appending an `int` that a function of the other module returns keeps int64.", "INT64[Constant,5]",
 				renderedParameter(functions, "imported_call_append"));
 
-		// Today, the same number read from the other module's top level has no dtype.
-		assertEquals("A tensor of an imported `int` has no dtype or shape.", "UNKNOWN[TOP]",
+		// The same number read from the other module's top level has the dtype and shape of its local twin.
+		assertEquals("A tensor of an imported `int` is an int32 scalar.", "INT32[scalar]",
 				renderedParameter(functions, "imported_constant"));
-		assertEquals("An array of an imported `int` has no dtype or shape.", "UNKNOWN[TOP]",
-				renderedParameter(functions, "imported_array"));
-		assertEquals("An array filled with an imported `int` has no dtype.", "UNKNOWN[Constant,2]",
+		assertEquals("An array of an imported `int` is an int64 scalar.", "INT64[scalar]", renderedParameter(functions, "imported_array"));
+		assertEquals("An array filled with an imported `int` is int64.", "INT64[Constant,2]",
 				renderedParameter(functions, "imported_full"));
 
-		for (String name : List.of("imported_append", "from_imported_append", "imported_list_append")) {
-			assertEquals("`" + name + "` receives an array of no dtype or length.", "UNKNOWN[Unresolved]",
-					renderedParameter(functions, name));
-			assertTrue("No input signature is inferred for `" + name + "`.",
-					findFunction(functions, name).getInferredInputSignature().isEmpty());
+		// Appending one number makes five elements; appending the list of two makes six.
+		for (Entry<String, Integer> appended : Map.of("imported_append", 5, "from_imported_append", 5, "imported_list_append", 6)
+				.entrySet()) {
+			String name = appended.getKey();
+			int length = appended.getValue();
+			assertEquals("`" + name + "` receives an int64 array.", "INT64[Constant," + length + "]", renderedParameter(functions, name));
+			assertEquals("An input signature is inferred for `" + name + "`.", "[tf.TensorSpec(shape=(" + length + ",), dtype=tf.int64)]",
+					findFunction(functions, name).getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
 		}
 	}
 
