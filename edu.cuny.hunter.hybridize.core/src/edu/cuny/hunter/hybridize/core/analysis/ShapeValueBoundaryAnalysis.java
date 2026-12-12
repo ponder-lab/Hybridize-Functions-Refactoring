@@ -291,6 +291,9 @@ class ShapeValueBoundaryAnalysis {
 	/** The walk memo, by (node, direction, seeded parameter colors). */
 	private final Map<String, Returned> memo = new HashMap<>();
 
+	/** The instructions in the arms the engine rules out in each node's context, by node, read once per node. */
+	private final Map<CGNode, BitSet> deferredInstructions = new HashMap<>();
+
 	ShapeValueBoundaryAnalysis(PythonSSAPropagationCallGraphBuilder builder, Map<PointerKey, Set<TensorOrigin>> tensorTypedKeys) {
 		this.builder = builder;
 		this.pointerAnalysis = builder.getPointerAnalysis();
@@ -347,7 +350,7 @@ class ShapeValueBoundaryAnalysis {
 			return Returned.NONE;
 
 		DefUse defUse = node.getDU();
-		BitSet deferred = this.builder.deferredInstructions(node);
+		BitSet deferred = this.deferredInstructions.computeIfAbsent(node, this.builder::deferredInstructions);
 		int[] parameters = ir.getSymbolTable().getParameterValueNumbers();
 		Walk walk = new Walk();
 		Set<Color> whole = EnumSet.noneOf(Color.class);
