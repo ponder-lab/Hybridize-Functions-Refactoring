@@ -12799,11 +12799,13 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 			assertFalse("`" + name + "` is not de-hybridized.", kept.getTransformations().contains(CONVERT_TO_EAGER));
 		}
 
-		// On Ariadne 0.52.125, the scan finds a tensor op in `keyed`, whose `max` call is given a key, and no unresolved call, so it stays
-		// hybrid because it computes tensors.
+		// On Ariadne 0.52.125, `max` with one positional argument has a summary that returns an element of it, here `x`
+		// (https://github.com/wala/ML/issues/1129), so the scan finds a tensor-typed result at the call. The summary doesn't call `key`.
+		// The
+		// unresolved-call check runs only when no tensor op is found.
 		Function keyed = getFunction("keyed");
-		assertTrue("The scan finds a tensor op in `keyed`.", keyed.getHasTensorComputation());
-		assertFalse("`keyed` has no unresolved call.", keyed.isTensorComputationUnresolved());
+		assertTrue("The scan finds a tensor-typed result at `keyed`'s `max` call.", keyed.getHasTensorComputation());
+		assertFalse("The unresolved-call check isn't reached for `keyed`.", keyed.isTensorComputationUnresolved());
 		assertFalse("`keyed` is not de-hybridized.", keyed.getTransformations().contains(CONVERT_TO_EAGER));
 
 		Function eager = getFunction("opaque_eager");
