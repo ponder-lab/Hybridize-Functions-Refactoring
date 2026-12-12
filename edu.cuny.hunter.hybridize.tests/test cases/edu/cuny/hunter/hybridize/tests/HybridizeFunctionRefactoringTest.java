@@ -17304,15 +17304,15 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * passing {@code True} at one and {@code False} at the other. The engine cuts, per calling context, the arm a guard rules out
 	 * (https://github.com/wala/ML/issues/1256), so {@code pick} keeps only {@code 2} in the context of the call passing {@code True}, and
 	 * {@code reshape_to}, which receives that Python {@code int} there and the shape tensor in the other context, has a primitive parameter
-	 * and is refused with HAS_PRIMITIVE_PARAMETERS before the shape check runs. TODO: {@code pick}, which hybridizes on Ariadne 0.52.124,
-	 * is falsely refused with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY: the call {@code tf.shape(c)} in the arm the engine rules out has no
-	 * callee in that context, so it reads as an unresolved call passing {@code c}'s value on
+	 * and is refused with HAS_PRIMITIVE_PARAMETERS before the shape check runs. {@code pick} computes the shape value and consumes it in
+	 * one trace, so nothing crosses its own boundary, and it hybridizes: the walk skips the arm the engine rules out, whose
+	 * {@code tf.shape(c)} has no callee in that context and would otherwise read as an unresolved call passing {@code c}'s value on
 	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374).
 	 */
 	@Test
 	public void testShapeValueAcrossBoundaryUnmodeledArgumentPhiPerCall() throws Exception {
 		Set<Function> functions = this.getFunctions();
-		assertPassesShapeValueAcrossBoundary(functions, "pick");
+		assertPickHybridizes(functions);
 		assertReshapeToHasPrimitiveParameter(functions);
 	}
 
@@ -17333,16 +17333,30 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * sites, passing {@code True} at one and {@code False} at the other. The engine cuts, per calling context, the arm a guard rules out
 	 * (https://github.com/wala/ML/issues/1256), so {@code count} returns only {@code 2} in the context of the call passing {@code True},
 	 * and {@code reshape_to}, which receives that Python {@code int} there and the shape tensor in the other context, has a primitive
-	 * parameter and is refused with HAS_PRIMITIVE_PARAMETERS before the shape check runs. TODO: {@code pick}, which hybridizes on Ariadne
-	 * 0.52.124, is falsely refused with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY: the call {@code tf.shape(c)} in the arm the engine rules out in
-	 * {@code count} has no callee in that context, so it reads as an unresolved call passing {@code c}'s value on
-	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374).
+	 * parameter and is refused with HAS_PRIMITIVE_PARAMETERS before the shape check runs. {@code pick} passes the shape value {@code count}
+	 * returns on to {@code reshape_to} inside one trace, so nothing crosses its own boundary, and it hybridizes: the walk skips the arm the
+	 * engine rules out in {@code count}, whose {@code tf.shape(c)} has no callee in that context and would otherwise read as an unresolved
+	 * call passing {@code c}'s value on (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374).
 	 */
 	@Test
 	public void testShapeValueAcrossBoundaryUnmodeledArgumentReturnPerCall() throws Exception {
 		Set<Function> functions = this.getFunctions();
-		assertPassesShapeValueAcrossBoundary(functions, "pick");
+		assertPickHybridizes(functions);
 		assertReshapeToHasPrimitiveParameter(functions);
+	}
+
+	/**
+	 * Asserts that {@code pick} hybridizes: it passes P1, is converted, and isn't refused with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374).
+	 *
+	 * @param functions The functions under analysis.
+	 */
+	private static void assertPickHybridizes(Set<Function> functions) {
+		Function pick = findFunction(functions, "pick");
+		assertEquals("`pick` hybridizes (P1).", P1, pick.getPassingPrecondition());
+		assertTrue("`pick` is converted.", pick.getTransformations().contains(CONVERT_TO_HYBRID));
+		assertNull("`pick` doesn't fail with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY.", pick.getStatus().getEntryMatchingCode(Function.PLUGIN_ID,
+				PreconditionFailure.PASSES_SHAPE_VALUE_ACROSS_BOUNDARY.getCode()));
 	}
 
 	/**
