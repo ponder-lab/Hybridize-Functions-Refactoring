@@ -83,6 +83,12 @@ updates:
       # a much larger refactor across the analyzer than dependabot can
       # safely propose. Drop the ignore once the test corpus migrates.
       - dependency-name: "tensorflow"
+      # CI installs `/requirements.txt` with `pip3.10`, since the tests
+      # need Python 3.10 for TensorFlow 2.9.3, and Black 26.12 requires
+      # Python 3.11 or newer. Drop the ignore once CI moves past 3.10 or
+      # runs Black under its own interpreter.
+      - dependency-name: "black"
+        versions: [">=26.12"]
 
   # Test scaffolding pip manifests:
   # - `edu.cuny.hunter.hybridize.tests/requirements.txt` (CI install set)
