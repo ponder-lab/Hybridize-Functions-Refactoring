@@ -1,8 +1,11 @@
 package edu.cuny.hunter.hybridize.core.analysis;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.eclipse.core.runtime.Platform.getLog;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -18,7 +21,9 @@ import java.util.function.BiPredicate;
 import org.eclipse.core.runtime.ILog;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.jface.text.BadLocationException;
+import org.eclipse.jface.text.Document;
 import org.eclipse.jface.text.IDocument;
+import org.python.pydev.ast.codecompletion.revisited.visitors.AssignDefinition;
 import org.python.pydev.ast.codecompletion.revisited.visitors.Definition;
 import org.python.pydev.ast.codecompletion.shell.AbstractShell;
 import org.python.pydev.ast.item_pointer.ItemPointer;
@@ -30,6 +35,7 @@ import org.python.pydev.core.IModule;
 import org.python.pydev.core.IPythonNature;
 import org.python.pydev.core.docutils.PySelection;
 import org.python.pydev.parser.jython.SimpleNode;
+import org.python.pydev.parser.jython.ast.Assign;
 import org.python.pydev.parser.jython.ast.Attribute;
 import org.python.pydev.parser.jython.ast.Call;
 import org.python.pydev.parser.jython.ast.ClassDef;
@@ -108,6 +114,55 @@ public class Util {
 				selection.getSelectedText(), selection.getLineWithoutCommentsOrLiterals().strip(), containingModName, containingFile,
 				nature.getProject()));
 
+		ItemPointer[] pointers = findDefinitions(selection, containingModName, containingFile, nature, monitor);
+
+		// Collect the potential declaring module names.
+		Set<String> potentialDeclaringModuleNames = new HashSet<>();
+
+		// for each match.
+		for (ItemPointer itemPointer : pointers) {
+			Definition definition = itemPointer.definition;
+			LOG.info("Found definition: " + definition + ".");
+
+			IModule module = definition.module;
+			LOG.info(String.format("Found module: %s.", module));
+
+			String moduleName = module.getName();
+			LOG.info(String.format("Found module name: %s.", moduleName));
+
+			// add it to the set of found module names.
+			potentialDeclaringModuleNames.add(moduleName);
+		}
+
+		// if we found a unique module name.
+		if (potentialDeclaringModuleNames.size() == 1) {
+			monitor.done();
+
+			// return the first one.
+			return potentialDeclaringModuleNames.iterator().next();
+		}
+
+		// otherwise, we have an ambiguous declaring module name.
+		throw new AmbiguousDeclaringModuleException(selection, containingModName, containingFile, nature,
+				potentialDeclaringModuleNames.size());
+	}
+
+	/**
+	 * Finds the definitions of the entity described in the given {@link PySelection}, as PyDev's definition lookup gives them: an import is
+	 * followed to what it imports, and an assignment is a definition of its own.
+	 *
+	 * @param selection The {@link PySelection} in question.
+	 * @param containingModName The name of the module containing the {@link PySelection}.
+	 * @param containingFile The {@link File} containing the module.
+	 * @param nature The {@link IPythonNature} to use.
+	 * @param monitor The IProgressMonitor to use.
+	 * @return The definitions found, at least one.
+	 * @throws BadLocationException On a parsing error.
+	 * @throws NoDeclaringModuleException When no definition is found.
+	 * @throws LostPyDevAnswerError If the lookup lost its answer to a dead PyDev completion server (issue 1121).
+	 */
+	private static ItemPointer[] findDefinitions(PySelection selection, String containingModName, File containingFile, IPythonNature nature,
+			IProgressMonitor monitor) throws BadLocationException, NoDeclaringModuleException {
 		RefactoringRequest request = new RefactoringRequest(containingFile, selection, nature);
 
 		request.acceptTypeshed = true;
@@ -140,35 +195,129 @@ public class Util {
 							selection.getSelectedText(), selection.getLineWithoutCommentsOrLiterals().strip(), containingModName,
 							containingFile.getName(), nature.getProject()));
 
-		// Collect the potential declaring module names.
-		Set<String> potentialDeclaringModuleNames = new HashSet<>();
+		return pointers;
+	}
 
-		// for each match.
-		for (ItemPointer itemPointer : pointers) {
-			Definition definition = itemPointer.definition;
-			LOG.info("Found definition: " + definition + ".");
+	/** How many assignments {@link #getBoundFullyQualifiedNames} follows from a name before it stops following them. */
+	static final int MAX_ALIAS_DEPTH = 8;
 
+	/**
+	 * What {@link #getBoundFullyQualifiedNames} gives for an assignment it found but couldn't follow to what it binds: one whose value
+	 * isn't a name, such as {@code functools.partial(tf.function, jit_compile=True)} or the result of another call, one that unpacks, one
+	 * past {@link #MAX_ALIAS_DEPTH} assignments, and one whose value's lookup fails. A name with no definition at all isn't one: its lookup
+	 * throws, as it does for its FQN.
+	 */
+	static final String UNFOLLOWED_BINDING = "<unfollowed>";
+
+	/**
+	 * The FQNs of what the given name may be bound to at run time. Each definition PyDev finds for it gives one or more. An assignment of
+	 * another name, such as {@code function = tf.function}, gives what that name may be bound to, followed in the module making the
+	 * assignment. Any other definition, such as a {@code def}, gives the FQN of the name in the module defining it, as
+	 * {@link #getFullyQualifiedName(SimpleNode, String, File, PySelection, IPythonNature, IProgressMonitor)} does. A name that more than
+	 * one assignment binds, as in the two branches of an {@code if}, has a definition for each. An assignment that can't be followed gives
+	 * {@link #UNFOLLOWED_BINDING}.
+	 *
+	 * @param node The name, a {@link Name} or an {@link Attribute}.
+	 * @param selection The {@link PySelection} of {@code node}.
+	 * @param containingModName The name of the module containing {@code node}.
+	 * @param containingFile The {@link File} containing the module.
+	 * @param nature The {@link IPythonNature} to use.
+	 * @param monitor The IProgressMonitor to use.
+	 * @return The FQNs of what {@code node} may be bound to, at least one.
+	 * @throws BadLocationException On a parsing error.
+	 * @throws NoDeclaringModuleException When no definition of {@code node} is found.
+	 */
+	public static Set<String> getBoundFullyQualifiedNames(SimpleNode node, PySelection selection, String containingModName,
+			File containingFile, IPythonNature nature, IProgressMonitor monitor) throws BadLocationException, NoDeclaringModuleException {
+		Set<String> ret = new HashSet<>();
+		addBoundFullyQualifiedNames(node, findDefinitions(selection, containingModName, containingFile, nature, monitor), nature, monitor,
+				0, new HashSet<>(), ret);
+		LOG.info("Bound FQNs of: " + NodeUtils.getFullRepresentationString(node) + " are: " + ret + ".");
+		return ret;
+	}
+
+	/**
+	 * Adds the FQNs of what the given definitions of a name may bind it to (see {@link #getBoundFullyQualifiedNames}). PyDev gives a name
+	 * that another module assigns one of that module's assignments, so each assignment found is looked up again from its own target, in its
+	 * own module, which gives every binding of the name there.
+	 *
+	 * @param node The name, a {@link Name} or an {@link Attribute}.
+	 * @param pointers The definitions of {@code node}.
+	 * @param nature The {@link IPythonNature} to use.
+	 * @param monitor The IProgressMonitor to use.
+	 * @param depth How many assignments have been followed to reach {@code node}.
+	 * @param seen The definitions already followed, by module, line and column.
+	 * @param ret The FQNs found, added to.
+	 */
+	private static void addBoundFullyQualifiedNames(SimpleNode node, ItemPointer[] pointers, IPythonNature nature, IProgressMonitor monitor,
+			int depth, Set<String> seen, Set<String> ret) {
+		for (ItemPointer pointer : pointers) {
+			Definition definition = pointer.definition;
 			IModule module = definition.module;
-			LOG.info(String.format("Found module: %s.", module));
+			File file = module.getFile();
 
-			String moduleName = module.getName();
-			LOG.info(String.format("Found module name: %s.", moduleName));
+			if (!(definition instanceof AssignDefinition assign)) {
+				ret.add(module.getName() + "." + NodeUtils.getRepresentationString(node));
+				continue;
+			}
 
-			// add it to the set of found module names.
-			potentialDeclaringModuleNames.add(moduleName);
+			if (file == null || depth >= MAX_ALIAS_DEPTH) {
+				LOG.info("Not following assignment: " + assign + " past " + depth + " assignment(s).");
+				ret.add(UNFOLLOWED_BINDING);
+				continue;
+			}
+
+			if (!seen.add(getKey(assign)))
+				continue;
+
+			try {
+				IDocument document = new Document(Files.readString(file.toPath(), UTF_8));
+				exprType target = assign.ast instanceof Assign statement && assign.targetPos >= 0
+						&& assign.targetPos < statement.targets.length ? statement.targets[assign.targetPos] : null;
+
+				// Every binding of the name in the assignment's module, this one included.
+				ItemPointer[] bindings = target instanceof Name
+						? findDefinitions(getSelection(target, document), module.getName(), file, nature, monitor)
+						: new ItemPointer[] { pointer };
+
+				for (ItemPointer binding : bindings) {
+					Definition bound = binding.definition;
+
+					if (bound instanceof AssignDefinition other && !getKey(other).equals(getKey(assign)) && !seen.add(getKey(other)))
+						continue; // Followed already.
+
+					if (bound instanceof AssignDefinition other && other.unpackPos < 0
+							&& (other.nodeValue instanceof Name || other.nodeValue instanceof Attribute)
+							&& other.module.getFile() != null) {
+						LOG.info("Following assignment: " + other + " to: " + NodeUtils.getFullRepresentationString(other.nodeValue) + ".");
+						File otherFile = other.module.getFile();
+						IDocument otherDocument = otherFile.equals(file) ? document
+								: new Document(Files.readString(otherFile.toPath(), UTF_8));
+						addBoundFullyQualifiedNames(other.nodeValue, findDefinitions(getSelection(other.nodeValue, otherDocument),
+								other.module.getName(), otherFile, nature, monitor), nature, monitor, depth + 1, seen, ret);
+					} else if (bound instanceof AssignDefinition other) {
+						// An assignment that unpacks, or of a value other than a name, such as a call's result.
+						LOG.info("Can't follow assignment: " + other + " of a value other than a name.");
+						ret.add(UNFOLLOWED_BINDING);
+					} else
+						// A binding by a def, a class, or an import.
+						ret.add(bound.module.getName() + "." + NodeUtils.getRepresentationString(node));
+				}
+			} catch (IOException | NoTextSelectionException | NoDeclaringModuleException | BadLocationException e) {
+				LOG.info("Can't follow assignment: " + assign + ".", e);
+				ret.add(UNFOLLOWED_BINDING);
+			}
 		}
+	}
 
-		// if we found a unique module name.
-		if (potentialDeclaringModuleNames.size() == 1) {
-			monitor.done();
-
-			// return the first one.
-			return potentialDeclaringModuleNames.iterator().next();
-		}
-
-		// otherwise, we have an ambiguous declaring module name.
-		throw new AmbiguousDeclaringModuleException(selection, containingModName, containingFile, nature,
-				potentialDeclaringModuleNames.size());
+	/**
+	 * A key telling the given definition apart from the other definitions of the program.
+	 *
+	 * @param definition A definition.
+	 * @return The definition's module, line and column.
+	 */
+	private static String getKey(Definition definition) {
+		return definition.module.getName() + ":" + definition.line + ":" + definition.col;
 	}
 
 	/**
