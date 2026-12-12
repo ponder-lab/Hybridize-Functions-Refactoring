@@ -17397,6 +17397,25 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374 on an edge the engine rules out whose source block
+	 * runs. {@code restore} copies its tensor parameter {@code n} to {@code m}, sets {@code m} to {@code -1} when {@code flag} is true, and
+	 * reshapes by {@code [m]}. Its only call passes {@code True}, so the engine rules out the edge from the test straight into the merge
+	 * (https://github.com/wala/ML/issues/1256), over which the φ would take {@code n}, though no instruction of that arm is skipped. The φ
+	 * takes no operand over that edge, so {@code n}'s value doesn't reach the shape operand, and {@code restore} isn't refused. Measured on
+	 * TensorFlow 2.9.3, {@code restore} with a bare {@code tf.function} gives the same values and shape as eager, and a traced caller sees
+	 * its static shape.
+	 */
+	@Test
+	public void testShapeValueAcrossBoundaryDeferredEdge() throws Exception {
+		Function restore = findFunction(this.getFunctions(), "restore");
+		assertFalse("`restore` passes no shape value across its boundary.", restore.getPassesShapeValueAcrossBoundary());
+		assertNull("`restore` doesn't fail with PASSES_SHAPE_VALUE_ACROSS_BOUNDARY.", restore.getStatus()
+				.getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.PASSES_SHAPE_VALUE_ACROSS_BOUNDARY.getCode()));
+		assertEquals("`restore` hybridizes (P1).", P1, restore.getPassingPrecondition());
+		assertTrue("`restore` is converted.", restore.getTransformations().contains(CONVERT_TO_HYBRID));
+	}
+
+	/**
 	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1225's single-node path, which
 	 * {@link #testShapeValueAcrossBoundaryUnmodeledArgument()} no longer reaches
 	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1343). {@code forward} is called with {@code 2} and with
