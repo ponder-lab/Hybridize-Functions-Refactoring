@@ -1,6 +1,7 @@
 package edu.cuny.hunter.hybridize.core.analysis;
 
 import java.util.ArrayDeque;
+import java.util.BitSet;
 import java.util.Deque;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -25,8 +26,11 @@ import com.ibm.wala.ipa.callgraph.propagation.PointerAnalysis;
 import com.ibm.wala.ipa.callgraph.propagation.PointerKey;
 import com.ibm.wala.ssa.DefUse;
 import com.ibm.wala.ssa.IR;
+import com.ibm.wala.ssa.ISSABasicBlock;
 import com.ibm.wala.ssa.SSABinaryOpInstruction;
+import com.ibm.wala.ssa.SSACFG;
 import com.ibm.wala.ssa.SSAInstruction;
+import com.ibm.wala.ssa.SSAPhiInstruction;
 import com.ibm.wala.ssa.SSAReturnInstruction;
 import com.ibm.wala.ssa.SSAUnaryOpInstruction;
 
@@ -82,8 +86,13 @@ import edu.cuny.hunter.hybridize.core.analysis.StaticShapeReadAnalysis.ShapeArgu
  * Future work: refine the refusal on the caller side, refusing only when a caller, itself traced, consumes the crossed shape where a static
  * extent is required. An index operand passes its colors on, since a gather's result takes its static dimensions from its indices' shape.
  * <p>
- * TODO: The walk is flow-insensitive, so a call in a branch that is never taken colors as one that is. Skip a branch the analysis decides
- * is dead once the engine publishes which branches it decides (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1225).
+ * The walk is flow-insensitive, except that it skips the arms the engine rules out in a node's calling context
+ * ({@link PythonSSAPropagationCallGraphBuilder#deferredInstructions(CGNode)}, https://github.com/wala/ML/issues/1256): an instruction in
+ * such an arm never runs in that context, and a φ takes no operand over an edge it rules out. Otherwise, a call in an arm a constant flag
+ * rules out, which has no callee in that context, would read as an unresolved call passing its arguments' colors on, so that
+ * {@code tf.shape(x)} in it would pass on {@code x}'s value rather than launder it
+ * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1374). A branch the engine doesn't decide is walked whether or not
+ * it is taken.
  */
 class ShapeValueBoundaryAnalysis {
 
@@ -338,6 +347,7 @@ class ShapeValueBoundaryAnalysis {
 			return Returned.NONE;
 
 		DefUse defUse = node.getDU();
+		BitSet deferred = this.builder.deferredInstructions(node);
 		int[] parameters = ir.getSymbolTable().getParameterValueNumbers();
 		Walk walk = new Walk();
 		Set<Color> whole = EnumSet.noneOf(Color.class);
@@ -349,10 +359,10 @@ class ShapeValueBoundaryAnalysis {
 		});
 
 		// Outbound, the sources are the node's own dynamic shape ops and the shape values its user callees return of their own accord,
-		// whether or not any argument is colored.
+		// whether or not any argument is colored, outside the arms the engine rules out in this context.
 		if (direction == Direction.OUTBOUND)
 			for (SSAInstruction instruction : ir.getInstructions())
-				if (instruction instanceof PythonInvokeInstruction invoke)
+				if (instruction instanceof PythonInvokeInstruction invoke && !deferred.get(invoke.iIndex()))
 					if (this.invokesDynamicShapeOp(node, invoke))
 						walk.colorDefs(invoke, EnumSet.of(Color.SHAPE));
 					else
@@ -375,6 +385,12 @@ class ShapeValueBoundaryAnalysis {
 				// StaticShapeReadAnalysis color a lexical write's variable and scan the nested functions reading it), and iterate a
 				// recursive walk to a fixpoint rather than reading NONE.
 				if (use instanceof AstLexicalWrite)
+					continue;
+
+				// An instruction in an arm the engine rules out in this context never runs in it, and a φ takes no operand over an edge
+				// it rules out.
+				if (use.iIndex() >= 0 && deferred.get(use.iIndex())
+						|| use instanceof SSAPhiInstruction phi && !this.takesOperand(node, phi, valueNumber))
 					continue;
 
 				if (use instanceof SSAReturnInstruction) {
@@ -505,6 +521,41 @@ class ShapeValueBoundaryAnalysis {
 		// combined with a tensor that is not one is data.
 		if (!descended && !(direction == Direction.OUTBOUND && this.combinesWithData(node, invoke, walk.colors)))
 			walk.colorDefs(invoke, walk.colorsOf(allUses(invoke)));
+	}
+
+	/**
+	 * True iff {@code phi} takes {@code valueNumber} over an edge the engine doesn't rule out in {@code node}'s context
+	 * ({@link PythonSSAPropagationCallGraphBuilder#isDeferred(CGNode, ISSABasicBlock, ISSABasicBlock)}). A φ's operand {@code i} comes over
+	 * the edge from the {@code i}th predecessor of its block.
+	 *
+	 * @param node The node whose IR holds {@code phi}.
+	 * @param phi The φ.
+	 * @param valueNumber One of {@code phi}'s operands.
+	 * @return False iff every edge over which {@code phi} takes {@code valueNumber} is ruled out; true when {@code phi}'s block isn't
+	 *         found.
+	 */
+	private boolean takesOperand(CGNode node, SSAPhiInstruction phi, int valueNumber) {
+		SSACFG cfg = node.getIR().getControlFlowGraph();
+
+		for (ISSABasicBlock block : cfg)
+			for (Iterator<SSAPhiInstruction> phis = block.iteratePhis(); phis.hasNext();) {
+				SSAPhiInstruction candidate = phis.next();
+
+				if (candidate != null && candidate.getDef() == phi.getDef()) {
+					int i = 0;
+
+					for (Iterator<ISSABasicBlock> predecessors = cfg.getPredNodes(block); predecessors.hasNext(); i++) {
+						ISSABasicBlock predecessor = predecessors.next();
+
+						if (i < phi.getNumberOfUses() && phi.getUse(i) == valueNumber && !this.builder.isDeferred(node, predecessor, block))
+							return true;
+					}
+
+					return false;
+				}
+			}
+
+		return true;
 	}
 
 	/**
