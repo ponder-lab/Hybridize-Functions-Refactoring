@@ -14143,27 +14143,46 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 	/**
 	 * Pins the unresolved statically-read-axis condition (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/811) for a
-	 * slice STORE. {@code store_bounded} writes a NumPy buffer up to {@code x.shape[1]}. Under a wildcard there that bound is {@code None},
-	 * and {@code mask[:None] = 1.0} silently fills every row, so the signature is withheld, as for the slice read in
-	 * {@link #testUnresolvedStaticallyReadAxesBlockHybridization()}'s {@code bounded}. {@code store_constant} bounds the same store by a
-	 * literal and reads no axis.
+	 * slice STORE. {@code store_bounded} writes a NumPy buffer up to {@code x.shape[1]}. Under a wildcard at axis 1, that bound is
+	 * {@code None}, and {@code mask[:None] = 1.0} silently fills every row, so the signature is withheld, as for the slice read in
+	 * {@link #testUnresolvedStaticallyReadAxesBlockHybridization()}'s {@code bounded}. {@code store_augmented} does the same with
+	 * {@code +=}, and {@code store_extended} bounds the second axis of an extended slice, {@code mask[:, : x.shape[1]]}, which under the
+	 * wildcard fills every column. {@code store_constant} bounds the same store by a literal and reads no axis.
 	 */
 	@Test
 	public void testUnresolvedStaticallyReadAxisAsSliceStoreBound() throws Exception {
 		this.setInferInputSignatures(true);
 
-		// TODO: The analysis finds this bound through the `slice` call that a slice store shares with a slice read today. Once the engine
-		// lowers a slice store as a subscript write keyed by a slice object (https://github.com/wala/ML/issues/1130), the bound is a field
-		// of that object, and the analysis must read it there to keep this result.
-		Function storeBounded = getFunction("store_bounded");
-		assertTrue("`store_bounded` feeds `x.shape[1]` into a slice store's bound, where a wildcard's None silently means to-the-end.",
-				storeBounded.getHasUnresolvedStaticallyReadAxes());
-		assertEquals("`store_bounded`'s signature is withheld.", Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES),
-				storeBounded.getInferredInputSignatureAbsenceReason());
+		// TODO: The analysis finds these bounds through the `slice` call that a slice store shares with a slice read today, augmented
+		// and extended stores included. Once the engine lowers a slice store as a subscript write keyed by a slice object
+		// (https://github.com/wala/ML/issues/1130), the bound is a field of that object, and the analysis must read it there to keep
+		// these results.
+		// Each store is checked before any assertion, so a failure names every store that lost its sink rather than only the first.
+		List<String> stores = List.of("store_bounded", "store_augmented", "store_extended");
+		List<String> unflagged = new ArrayList<>();
+		List<String> notWithheld = new ArrayList<>();
+
+		for (String name : stores) {
+			Function function = getFunction(name);
+
+			if (!Boolean.TRUE.equals(function.getHasUnresolvedStaticallyReadAxes()))
+				unflagged.add(name);
+
+			if (!Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES)
+					.equals(function.getInferredInputSignatureAbsenceReason()))
+				notWithheld.add(name);
+		}
+
+		assertEquals("Each store feeds `x.shape[1]` into a slice store's bound, where a wildcard's None silently means to-the-end.",
+				List.of(), unflagged);
+		assertEquals("So each store's signature is withheld.", List.of(), notWithheld);
 
 		Function storeConstant = getFunction("store_constant");
 		assertFalse("`store_constant` bounds its store by a literal and reads no axis.",
 				storeConstant.getHasUnresolvedStaticallyReadAxes());
+		assertNotEquals("So `store_constant`'s signature is not withheld for a statically-read axis.",
+				Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES),
+				storeConstant.getInferredInputSignatureAbsenceReason());
 	}
 
 	/**
