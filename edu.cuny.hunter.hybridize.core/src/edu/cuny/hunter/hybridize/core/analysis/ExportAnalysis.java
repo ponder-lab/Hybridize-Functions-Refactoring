@@ -301,7 +301,7 @@ public class ExportAnalysis {
 			int funcs = argument(invoke, 1, "funcs");
 
 			if (funcs != -1)
-				for (int element : elementValues(defUse, funcs))
+				for (int element : getElementValues(defUse, funcs))
 					if (!this.addConcreteFunctionReceiver(node, defUse, element, this.exportedFunctions))
 						this.unresolved = true;
 		}
@@ -323,7 +323,7 @@ public class ExportAnalysis {
 
 		Set<InstanceKey> containers = new HashSet<>(this.exportedContainers);
 		this.addPointsToAndElements(node, signatures, this.signatureFunctions);
-		Set<Integer> elements = elementValues(defUse, signatures);
+		Set<Integer> elements = getElementValues(defUse, signatures);
 
 		// A container literal allocated and written here has its entries resolved one by one below. One received from elsewhere, even if
 		// written here too, may hold entries this node does not show, so it is left to the field check.
@@ -375,12 +375,12 @@ public class ExportAnalysis {
 	 * @param container The container value.
 	 * @return The element values.
 	 */
-	private static Set<Integer> elementValues(DefUse defUse, int container) {
-		return elementValues(defUse, container, new HashSet<>());
+	private static Set<Integer> getElementValues(DefUse defUse, int container) {
+		return getElementValues(defUse, container, new HashSet<>());
 	}
 
 	/**
-	 * The element values of {@code container}, as {@link #elementValues(DefUse, int)} gives them, skipping the containers in
+	 * The element values of {@code container}, as {@link #getElementValues(DefUse, int)} gives them, skipping the containers in
 	 * {@code visited}, whose elements are already being taken, such as a container slice-stored into itself.
 	 *
 	 * @param defUse The node's def-use information.
@@ -388,7 +388,7 @@ public class ExportAnalysis {
 	 * @param visited The containers whose elements are being taken.
 	 * @return The element values.
 	 */
-	private static Set<Integer> elementValues(DefUse defUse, int container, Set<Integer> visited) {
+	private static Set<Integer> getElementValues(DefUse defUse, int container, Set<Integer> visited) {
 		Set<Integer> ret = new HashSet<>();
 
 		if (!visited.add(container))
@@ -397,7 +397,7 @@ public class ExportAnalysis {
 		for (SSAInstruction use : Iterator2Iterable.make(defUse.getUses(container)))
 			if (use instanceof PythonPropertyWrite write && write.getObjectRef() == container)
 				if (defUse.getDef(write.getMemberRef()) instanceof SSANewInstruction key && key.getConcreteType().equals(PythonTypes.slice))
-					ret.addAll(elementValues(defUse, write.getValue(), visited));
+					ret.addAll(getElementValues(defUse, write.getValue(), visited));
 				else
 					ret.add(write.getValue());
 
