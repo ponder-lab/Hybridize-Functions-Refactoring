@@ -68,8 +68,8 @@ import com.ibm.wala.util.graph.dominators.Dominators;
  * <p>
  * The same scan backs the item-assignment precondition (issue 1098): a subscript store ({@code y[i] = v}, augmented forms included) into a
  * parameter-derived, tensor-typed value works eagerly on a NumPy array, but a symbolic tensor has no {@code __setitem__}, so tracing raises
- * a {@code TypeError}. A slice store ({@code y[1:3] = v}) is not seen: the engine lowers it to a call of the {@code slice} builtin, not to
- * a subscript store (https://github.com/wala/ML/issues/1130).
+ * a {@code TypeError}. A slice store ({@code y[1:3] = v}) is one too: the engine lowers it to a subscript store keyed by a slice object
+ * (https://github.com/wala/ML/issues/1130).
  * <p>
  * The same scan backs a third precondition (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1169): passing such a
  * value as {@code tf.constant}'s {@code value} works eagerly, where it is a NumPy array or an eager tensor, but {@code tf.constant} rejects

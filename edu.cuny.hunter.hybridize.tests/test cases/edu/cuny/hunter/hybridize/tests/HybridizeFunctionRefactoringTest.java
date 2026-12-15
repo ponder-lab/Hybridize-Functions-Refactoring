@@ -16068,11 +16068,15 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertNotNull("`store_string_key` fails with HAS_TENSOR_PARAMETER_ITEM_ASSIGNMENT.", storeStringKey.getStatus()
 				.getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_TENSOR_PARAMETER_ITEM_ASSIGNMENT.getCode()));
 
-		// TODO: Expect HAS_TENSOR_PARAMETER_ITEM_ASSIGNMENT once the engine lowers a slice store to a subscript store:
-		// https://github.com/wala/ML/issues/1130.
-		for (String identifier : List.of("store_slice", "add_to_slice"))
-			assertFalse("`" + identifier + "`'s slice store lowers to a `slice` call, so it is not yet seen as an assignment.",
-					getFunction(identifier).getHasTensorParameterItemAssignment());
+		// The engine lowers a slice store to a subscript store keyed by a slice object (https://github.com/wala/ML/issues/1130).
+		for (String identifier : List.of("store_slice", "add_to_slice")) {
+			Function function = getFunction(identifier);
+			assertTrue("`" + identifier + "` assigns into a slice of a tensor computed from its parameter.",
+					function.getHasTensorParameterItemAssignment());
+			assertNull("`" + identifier + "` must not pass a precondition.", function.getPassingPrecondition());
+			assertNotNull("`" + identifier + "` fails with HAS_TENSOR_PARAMETER_ITEM_ASSIGNMENT.", function.getStatus()
+					.getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_TENSOR_PARAMETER_ITEM_ASSIGNMENT.getCode()));
+		}
 
 		// A store into the parameter itself also mutates the caller's array, which the side-effect precondition declines first.
 		for (String identifier : List.of("set_first", "add_to_first")) {
