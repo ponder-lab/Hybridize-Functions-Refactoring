@@ -2560,6 +2560,28 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * A broader supplied signature on a function whose concrete function is stored into a slice of the list converted to a TensorFlow Lite
+	 * model (#808): {@code funcs[:] = [f.get_concrete_function()]} writes the elements of the list on its right into {@code funcs}, so
+	 * {@code f} is found exported, not possibly exported, and the narrowing is declined. The engine lowers the store to a subscript write
+	 * keyed by a slice object (https://github.com/wala/ML/issues/1130), whose value is the list on the right rather than an element.
+	 */
+	@Test
+	public void testReconfigureNarrowBroaderExportedTFLiteSliceStore() throws Exception {
+		helperAssertExportDeclined(true);
+	}
+
+	/**
+	 * A broader supplied signature on a function whose concrete function is in a list that is stored into a slice of itself before it is
+	 * converted to a TensorFlow Lite model (#808): {@code funcs[:] = funcs} leaves the list's elements as they were, so {@code f} is still
+	 * found exported, and the narrowing is declined. Taking the elements of the stored value (https://github.com/wala/ML/issues/1130)
+	 * reaches {@code funcs} again, whose elements are already being taken.
+	 */
+	@Test
+	public void testReconfigureNarrowBroaderExportedTFLiteSelfSliceStore() throws Exception {
+		helperAssertExportDeclined(true);
+	}
+
+	/**
 	 * A broader supplied signature on a method of a Keras model converted to a TensorFlow Lite model (#808): converting the model exports
 	 * it, so the narrowing is declined.
 	 */
@@ -14153,10 +14175,9 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	public void testUnresolvedStaticallyReadAxisAsSliceStoreBound() throws Exception {
 		this.setInferInputSignatures(true);
 
-		// TODO: The analysis finds these bounds through the `slice` call that a slice store shares with a slice read today, augmented
-		// and extended stores included. Once the engine lowers a slice store as a subscript write keyed by a slice object
-		// (https://github.com/wala/ML/issues/1130), the bound is a field of that object, and the analysis must read it there to keep
-		// these results.
+		// The engine lowers a slice store to a subscript write keyed by a slice object (https://github.com/wala/ML/issues/1130), so the
+		// bound is a field of that object, and an extended slice's key is a tuple holding it. An augmented store's read is still a call of
+		// the `slice` builtin.
 		// Each store is checked before any assertion, so a failure names every store that lost its sink rather than only the first.
 		List<String> stores = List.of("store_bounded", "store_augmented", "store_extended");
 		List<String> unflagged = new ArrayList<>();
@@ -14183,6 +14204,12 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertNotEquals("So `store_constant`'s signature is not withheld for a statically-read axis.",
 				Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES),
 				storeConstant.getInferredInputSignatureAbsenceReason());
+
+		// TODO: `store_indexed`'s store is keyed by a tuple holding `x.shape[1]` as an index, not as a slice bound, so it is no slice-bound
+		// sink. Under a wildcard the index is None, which NumPy takes as a new axis, so the store silently writes every row:
+		// https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1386.
+		assertFalse("`store_indexed` indexes its store by `x.shape[1]`, which bounds no slice.",
+				getFunction("store_indexed").getHasUnresolvedStaticallyReadAxes());
 	}
 
 	/**
@@ -16068,11 +16095,15 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertNotNull("`store_string_key` fails with HAS_TENSOR_PARAMETER_ITEM_ASSIGNMENT.", storeStringKey.getStatus()
 				.getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_TENSOR_PARAMETER_ITEM_ASSIGNMENT.getCode()));
 
-		// TODO: Expect HAS_TENSOR_PARAMETER_ITEM_ASSIGNMENT once the engine lowers a slice store to a subscript store:
-		// https://github.com/wala/ML/issues/1130.
-		for (String identifier : List.of("store_slice", "add_to_slice"))
-			assertFalse("`" + identifier + "`'s slice store lowers to a `slice` call, so it is not yet seen as an assignment.",
-					getFunction(identifier).getHasTensorParameterItemAssignment());
+		// The engine lowers a slice store to a subscript store keyed by a slice object (https://github.com/wala/ML/issues/1130).
+		for (String identifier : List.of("store_slice", "add_to_slice")) {
+			Function function = getFunction(identifier);
+			assertTrue("`" + identifier + "` assigns into a slice of a tensor computed from its parameter.",
+					function.getHasTensorParameterItemAssignment());
+			assertNull("`" + identifier + "` must not pass a precondition.", function.getPassingPrecondition());
+			assertNotNull("`" + identifier + "` fails with HAS_TENSOR_PARAMETER_ITEM_ASSIGNMENT.", function.getStatus()
+					.getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_TENSOR_PARAMETER_ITEM_ASSIGNMENT.getCode()));
+		}
 
 		// A store into the parameter itself also mutates the caller's array, which the side-effect precondition declines first.
 		for (String identifier : List.of("set_first", "add_to_first")) {

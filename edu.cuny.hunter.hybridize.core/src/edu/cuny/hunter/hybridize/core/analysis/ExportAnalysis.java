@@ -15,6 +15,7 @@ import com.ibm.wala.cast.ir.ssa.AstLexicalRead;
 import com.ibm.wala.cast.python.ssa.PythonInvokeInstruction;
 import com.ibm.wala.cast.python.ssa.PythonPropertyRead;
 import com.ibm.wala.cast.python.ssa.PythonPropertyWrite;
+import com.ibm.wala.cast.python.types.PythonTypes;
 import com.ibm.wala.ipa.callgraph.CGNode;
 import com.ibm.wala.ipa.callgraph.CallGraph;
 import com.ibm.wala.ipa.callgraph.propagation.InstanceFieldKey;
@@ -367,18 +368,38 @@ public class ExportAnalysis {
 
 	/**
 	 * The values written into the list or tuple literal {@code container}, or {@code container} itself when it is not written into in this
-	 * node (for example, a single concrete function passed without a list).
+	 * node (for example, a single concrete function passed without a list). A store into a slice of the container, {@code funcs[:] = v},
+	 * writes the elements of {@code v}, so those are taken instead of {@code v} (https://github.com/wala/ML/issues/1130).
 	 *
 	 * @param defUse The node's def-use information.
 	 * @param container The container value.
 	 * @return The element values.
 	 */
 	private static Set<Integer> elementValues(DefUse defUse, int container) {
+		return elementValues(defUse, container, new HashSet<>());
+	}
+
+	/**
+	 * The element values of {@code container}, as {@link #elementValues(DefUse, int)} gives them, skipping the containers in
+	 * {@code visited}, whose elements are already being taken, such as a container slice-stored into itself.
+	 *
+	 * @param defUse The node's def-use information.
+	 * @param container The container value.
+	 * @param visited The containers whose elements are being taken.
+	 * @return The element values.
+	 */
+	private static Set<Integer> elementValues(DefUse defUse, int container, Set<Integer> visited) {
 		Set<Integer> ret = new HashSet<>();
+
+		if (!visited.add(container))
+			return ret;
 
 		for (SSAInstruction use : Iterator2Iterable.make(defUse.getUses(container)))
 			if (use instanceof PythonPropertyWrite write && write.getObjectRef() == container)
-				ret.add(write.getValue());
+				if (defUse.getDef(write.getMemberRef()) instanceof SSANewInstruction key && key.getConcreteType().equals(PythonTypes.slice))
+					ret.addAll(elementValues(defUse, write.getValue(), visited));
+				else
+					ret.add(write.getValue());
 
 		if (ret.isEmpty())
 			ret.add(container);
