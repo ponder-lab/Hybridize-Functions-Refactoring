@@ -7664,6 +7664,45 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * {@code Dataset} has no {@code __init__} of its own, so {@code Dataset()} runs {@code Base.__init__}, whose {@code augmentations}
+	 * defaults to a {@code DefaultAugmentation}. {@code preprocess} then calls {@code DefaultAugmentation.augment} through the dataset, as
+	 * TensorSpeech-TensorFlowASR's {@code ASRSliceDataset} reaches its {@code Augmentation}. {@code PassedAugmentation.augment} is reached
+	 * the same way, except that the call passes the collaborator.
+	 */
+	@Test
+	public void testCallThroughInheritedInitDefault() throws Exception {
+		Function passed = getFunction("PassedAugmentation.augment");
+		assertTrue("A collaborator the instantiation passes is reached.", passed.getHasTensorParameter());
+
+		// TODO: An instantiation that runs an inherited `__init__` doesn't bind a parameter it leaves to its default
+		// (https://github.com/wala/ML/issues/1496), so `DefaultAugmentation.augment` has no call-graph node. Once it does, it is reached
+		// like `PassedAugmentation.augment`.
+		Function defaulted = getFunction("DefaultAugmentation.augment");
+		assertNull(defaulted.getHasTensorParameter());
+		assertNotNull(defaulted.getEntryMatchingFailure(UNDETERMINABLE_TENSOR_PARAMETER));
+		assertNotNull(defaulted.getEntryMatchingFailure(UNDETERMINABLE_SIDE_EFFECTS));
+	}
+
+	/**
+	 * {@code preprocess(**vars(config), ...)} passes {@code config}'s attributes as keyword arguments, so {@code preprocess} calls
+	 * {@code SpreadAugmentation.augment} through the {@code augmentations} attribute, as TensorSpeech-TensorFlowASR builds a dataset from
+	 * its parsed configuration. {@code PassedAugmentation.augment} is reached the same way, except that the call passes the collaborator by
+	 * name.
+	 */
+	@Test
+	public void testCallThroughVarsSpread() throws Exception {
+		Function passed = getFunction("PassedAugmentation.augment");
+		assertTrue("A collaborator the call passes by name is reached.", passed.getHasTensorParameter());
+
+		// TODO: A `vars(obj)` result holds none of the object's attributes (https://github.com/wala/ML/issues/1497), so
+		// `SpreadAugmentation.augment` has no call-graph node. Once it does, it is reached like `PassedAugmentation.augment`.
+		Function spread = getFunction("SpreadAugmentation.augment");
+		assertNull(spread.getHasTensorParameter());
+		assertNotNull(spread.getEntryMatchingFailure(UNDETERMINABLE_TENSOR_PARAMETER));
+		assertNotNull(spread.getEntryMatchingFailure(UNDETERMINABLE_SIDE_EFFECTS));
+	}
+
+	/**
 	 * {@code Layer.add_loss} appends to the layer's losses (https://github.com/wala/ML/issues/1095), so a {@code call} that registers a
 	 * loss writes the layer, an object that outlives the call. {@code Var.call} adds a loss to its own layer, {@code Outer.call} reaches
 	 * that write by calling its inner {@code Var}, and {@code Vae.call} adds one to a subclassed {@code tf.keras.Model}. Each has a Python
