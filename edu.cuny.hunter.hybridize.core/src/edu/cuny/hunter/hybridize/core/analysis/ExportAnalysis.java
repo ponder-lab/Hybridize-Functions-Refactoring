@@ -178,10 +178,10 @@ public class ExportAnalysis {
 		this.exportedFunctions.addAll(this.signatureFunctions);
 
 		for (InstanceKey instance : this.exportedFunctions)
-			this.exportedFunctionTypes.add(typeName(instance.concreteType().getReference()));
+			this.exportedFunctionTypes.add(getTypeName(instance.concreteType().getReference()));
 
 		for (InstanceKey instance : this.signatureFunctions)
-			this.signatureFunctionTypes.add(typeName(instance.concreteType().getReference()));
+			this.signatureFunctionTypes.add(getTypeName(instance.concreteType().getReference()));
 
 		if (this.exportedFunctions.isEmpty() && this.exportedContainers.isEmpty() && this.exportedObjects.isEmpty()
 				&& this.possiblyExportedObjects.isEmpty())
@@ -241,7 +241,7 @@ public class ExportAnalysis {
 		while (!worklist.isEmpty())
 			for (InstanceFieldPointerKey field : fields.getOrDefault(worklist.pop(), List.of()))
 				for (InstanceKey value : this.pointerAnalysis.getPointsToSet(field)) {
-					into.add(typeName(value.concreteType().getReference()));
+					into.add(getTypeName(value.concreteType().getReference()));
 
 					if (visited.add(value))
 						worklist.push(value);
@@ -259,7 +259,7 @@ public class ExportAnalysis {
 		boolean any = false;
 
 		for (InstanceKey value : this.pointerAnalysis.getPointsToSet(field)) {
-			into.add(typeName(value.concreteType().getReference()));
+			into.add(getTypeName(value.concreteType().getReference()));
 			any = true;
 		}
 
@@ -274,31 +274,31 @@ public class ExportAnalysis {
 	 * @param defUse The node's def-use information.
 	 */
 	private void scan(CGNode node, PythonInvokeInstruction invoke, DefUse defUse) {
-		String member = this.memberName(node, defUse, invoke.getUse(0));
-		String receiver = this.receiverName(node, defUse, invoke.getUse(0));
+		String member = this.getMemberName(node, defUse, invoke.getUse(0));
+		String receiver = this.getReceiverName(node, defUse, invoke.getUse(0));
 
 		if (SAVE.equals(member) && SAVED_MODEL.equals(receiver)) {
 			// tf.saved_model.save(obj, export_dir, signatures=None, options=None)
-			this.addPointsToOrFlag(node, argument(invoke, 1, "obj"), this.exportedObjects);
-			this.addSignatures(node, defUse, argument(invoke, 3, "signatures"));
+			this.addPointsToOrFlag(node, getArgument(invoke, 1, "obj"), this.exportedObjects);
+			this.addSignatures(node, defUse, getArgument(invoke, 3, "signatures"));
 		} else if (SAVE.equals(member)) {
 			// model.save(filepath, overwrite=True, include_optimizer=True, save_format=None, signatures=None, options=None, ...): a Keras
 			// model saving itself, or any other object with a `save` method, so what it stores is only possibly exported.
 			if (defUse.getDef(invoke.getUse(0)) instanceof PythonPropertyRead read)
 				this.addPointsTo(node, read.getObjectRef(), this.possiblyExportedObjects);
 
-			this.addSignatures(node, defUse, argument(invoke, 5, "signatures"));
+			this.addSignatures(node, defUse, getArgument(invoke, 5, "signatures"));
 		} else if (SAVE_MODEL.equals(member) && MODELS.equals(receiver)) {
 			// tf.keras.models.save_model(model, filepath, overwrite=True, include_optimizer=True, save_format=None, signatures=None, ...)
-			this.addPointsToOrFlag(node, argument(invoke, 1, "model"), this.exportedObjects);
-			this.addSignatures(node, defUse, argument(invoke, 6, "signatures"));
+			this.addPointsToOrFlag(node, getArgument(invoke, 1, "model"), this.exportedObjects);
+			this.addSignatures(node, defUse, getArgument(invoke, 6, "signatures"));
 		} else if (FROM_KERAS_MODEL.equals(member) && TFLITE_CONVERTER.equals(receiver))
 			// tf.lite.TFLiteConverter.from_keras_model(model)
-			this.addPointsToOrFlag(node, argument(invoke, 1, "model"), this.exportedObjects);
+			this.addPointsToOrFlag(node, getArgument(invoke, 1, "model"), this.exportedObjects);
 		else if (FROM_CONCRETE_FUNCTIONS.equals(member) && TFLITE_CONVERTER.equals(receiver)) {
 			// tf.lite.TFLiteConverter.from_concrete_functions(funcs, trackable_obj=None): each element is the result of a
 			// `get_concrete_function` call, whose receiver is the exported function.
-			int funcs = argument(invoke, 1, "funcs");
+			int funcs = getArgument(invoke, 1, "funcs");
 
 			if (funcs != -1)
 				for (int element : elementValues(defUse, funcs))
@@ -362,7 +362,7 @@ public class ExportAnalysis {
 		// TODO: Follow the concrete function's value instead once the engine gives a `get_concrete_function` result one
 		// (https://github.com/wala/ML/issues/1433).
 		return defUse.getDef(value) instanceof PythonInvokeInstruction call
-				&& GET_CONCRETE_FUNCTION.equals(this.memberName(node, defUse, call.getUse(0)))
+				&& GET_CONCRETE_FUNCTION.equals(this.getMemberName(node, defUse, call.getUse(0)))
 				&& defUse.getDef(call.getUse(0)) instanceof PythonPropertyRead read && this.addPointsTo(node, read.getObjectRef(), into);
 	}
 
@@ -416,7 +416,7 @@ public class ExportAnalysis {
 	 * @param value The value.
 	 * @return The member name, or {@code null}.
 	 */
-	private String memberName(CGNode node, DefUse defUse, int value) {
+	private String getMemberName(CGNode node, DefUse defUse, int value) {
 		return defUse.getDef(value) instanceof PythonPropertyRead read
 				? Util.resolveStringConstant(node, read.getMemberRef(), this.pointerAnalysis)
 				: null;
@@ -431,14 +431,14 @@ public class ExportAnalysis {
 	 * @param value The value.
 	 * @return The receiver's name, or {@code null}.
 	 */
-	private String receiverName(CGNode node, DefUse defUse, int value) {
+	private String getReceiverName(CGNode node, DefUse defUse, int value) {
 		if (!(defUse.getDef(value) instanceof PythonPropertyRead read))
 			return null;
 
 		SSAInstruction receiver = defUse.getDef(read.getObjectRef());
 
 		if (receiver instanceof PythonPropertyRead)
-			return this.memberName(node, defUse, read.getObjectRef());
+			return this.getMemberName(node, defUse, read.getObjectRef());
 
 		if (receiver instanceof AstGlobalRead global) {
 			String name = global.getGlobalName();
@@ -461,7 +461,7 @@ public class ExportAnalysis {
 	 * @param keyword The parameter's name.
 	 * @return The argument value, or {@code -1}.
 	 */
-	private static int argument(PythonInvokeInstruction invoke, int position, String keyword) {
+	private static int getArgument(PythonInvokeInstruction invoke, int position, String keyword) {
 		if (invoke.getKeywords().contains(keyword))
 			return invoke.getUse(keyword);
 
@@ -531,7 +531,7 @@ public class ExportAnalysis {
 	 *         exported value could not be resolved, or it is stored on an object a {@code save} call is made on.
 	 */
 	Boolean isExported(TypeReference functionType) {
-		String name = typeName(functionType);
+		String name = getTypeName(functionType);
 
 		if (this.exportedFunctionTypes.contains(name))
 			return Boolean.TRUE;
@@ -550,7 +550,7 @@ public class ExportAnalysis {
 	 * @return True iff the function is found exported as a signature.
 	 */
 	boolean isSignature(TypeReference functionType) {
-		return this.signatureFunctionTypes.contains(typeName(functionType));
+		return this.signatureFunctionTypes.contains(getTypeName(functionType));
 	}
 
 	/**
@@ -561,7 +561,7 @@ public class ExportAnalysis {
 	 * @param type The type.
 	 * @return The normalized name.
 	 */
-	private static String typeName(TypeReference type) {
+	private static String getTypeName(TypeReference type) {
 		String name = type.getName().toString();
 		return name.startsWith("L$") ? "L" + name.substring(2) : name;
 	}
