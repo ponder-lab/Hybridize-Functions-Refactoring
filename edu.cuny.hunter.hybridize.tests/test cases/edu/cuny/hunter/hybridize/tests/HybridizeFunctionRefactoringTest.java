@@ -7672,7 +7672,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	@Test
 	public void testCallThroughInheritedInitDefault() throws Exception {
 		Function passed = getFunction("PassedAugmentation.augment");
-		assertTrue("A collaborator the instantiation passes is reached.", passed.getHasTensorParameter());
+		assertEquals("A collaborator the instantiation passes is reached.", TRUE, passed.getHasTensorParameter());
 
 		// TODO: An instantiation that runs an inherited `__init__` doesn't bind a parameter it leaves to its default
 		// (https://github.com/wala/ML/issues/1496), so `DefaultAugmentation.augment` has no call-graph node. Once it does, it is reached
@@ -7692,7 +7692,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	@Test
 	public void testCallThroughVarsSpread() throws Exception {
 		Function passed = getFunction("PassedAugmentation.augment");
-		assertTrue("A collaborator the call passes by name is reached.", passed.getHasTensorParameter());
+		assertEquals("A collaborator the call passes by name is reached.", TRUE, passed.getHasTensorParameter());
 
 		// TODO: A `vars(obj)` result holds none of the object's attributes (https://github.com/wala/ML/issues/1497), so
 		// `SpreadAugmentation.augment` has no call-graph node. Once it does, it is reached like `PassedAugmentation.augment`.
@@ -7700,6 +7700,24 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertNull(spread.getHasTensorParameter());
 		assertNotNull(spread.getEntryMatchingFailure(UNDETERMINABLE_TENSOR_PARAMETER));
 		assertNotNull(spread.getEntryMatchingFailure(UNDETERMINABLE_SIDE_EFFECTS));
+	}
+
+	/**
+	 * {@code fire.Fire(main)} runs {@code main}, whose {@code tfrecords} flag selects {@code records} when the command line passes
+	 * {@code --tfrecords} and {@code slices} otherwise, as TensorSpeech-TensorFlowASR's training script chooses its dataset.
+	 */
+	@Test
+	public void testCallThroughFireFlagDefault() throws Exception {
+		Function slices = getFunction("slices");
+		assertEquals("The arm the flag's default selects is reached.", TRUE, slices.getHasTensorParameter());
+
+		// TODO: A guard on a parameter that `fire.Fire` binds from its default is decided from that default
+		// (https://github.com/wala/ML/issues/1498), so the arm `--tfrecords` selects is cut and `records` has no call-graph node. Once it
+		// isn't, `records` is reached like `slices`.
+		Function records = getFunction("records");
+		assertNull(records.getHasTensorParameter());
+		assertNotNull(records.getEntryMatchingFailure(UNDETERMINABLE_TENSOR_PARAMETER));
+		assertNotNull(records.getEntryMatchingFailure(UNDETERMINABLE_SIDE_EFFECTS));
 	}
 
 	/**
