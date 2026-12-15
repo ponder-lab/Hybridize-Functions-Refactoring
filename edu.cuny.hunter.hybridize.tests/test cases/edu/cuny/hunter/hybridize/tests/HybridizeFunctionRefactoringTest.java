@@ -14153,10 +14153,9 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	public void testUnresolvedStaticallyReadAxisAsSliceStoreBound() throws Exception {
 		this.setInferInputSignatures(true);
 
-		// TODO: The analysis finds these bounds through the `slice` call that a slice store shares with a slice read today, augmented
-		// and extended stores included. Once the engine lowers a slice store as a subscript write keyed by a slice object
-		// (https://github.com/wala/ML/issues/1130), the bound is a field of that object, and the analysis must read it there to keep
-		// these results.
+		// The engine lowers a slice store to a subscript write keyed by a slice object (https://github.com/wala/ML/issues/1130), so the
+		// bound is a field of that object, and an extended slice's key is a tuple holding it. An augmented store's read is still a call of
+		// the `slice` builtin.
 		// Each store is checked before any assertion, so a failure names every store that lost its sink rather than only the first.
 		List<String> stores = List.of("store_bounded", "store_augmented", "store_extended");
 		List<String> unflagged = new ArrayList<>();
