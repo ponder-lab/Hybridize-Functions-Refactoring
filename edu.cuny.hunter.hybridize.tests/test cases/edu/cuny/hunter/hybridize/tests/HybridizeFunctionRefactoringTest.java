@@ -2571,6 +2571,17 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * A broader supplied signature on a function whose concrete function is in a list that is stored into a slice of itself before it is
+	 * converted to a TensorFlow Lite model (#808): {@code funcs[:] = funcs} leaves the list's elements as they were, so {@code f} is still
+	 * found exported, and the narrowing is declined. Taking the elements of the stored value (https://github.com/wala/ML/issues/1130)
+	 * reaches {@code funcs} again, whose elements are already being taken.
+	 */
+	@Test
+	public void testReconfigureNarrowBroaderExportedTFLiteSelfSliceStore() throws Exception {
+		helperAssertExportDeclined(true);
+	}
+
+	/**
 	 * A broader supplied signature on a method of a Keras model converted to a TensorFlow Lite model (#808): converting the model exports
 	 * it, so the narrowing is declined.
 	 */
