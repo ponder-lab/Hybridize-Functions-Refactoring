@@ -73,6 +73,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -7627,6 +7628,39 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		for (Function function : functions)
 			assertFalse(function.getIdentifier() + " writes only a Box created within its own closure.",
 					function.getHasPythonSideEffects());
+	}
+
+	/**
+	 * A store into a view of a NumPy array the caller allocates writes that array (https://github.com/wala/ML/issues/1491).
+	 * {@code store_through_element} stores into a row read off its parameter, {@code store_through_slice} into a slice of it, and
+	 * {@code store_into_element_of_element} into an element of a row in one statement, so each has a Python side-effect. A read by an array
+	 * of indices or by a mask copies (https://github.com/wala/ML/issues/1493), as does arithmetic, so a store into
+	 * {@code store_into_index_array_read}'s, {@code store_into_mask_read}'s or {@code store_into_sum}'s result writes only the copy.
+	 * {@code store_into_local} stores into an array it allocates itself.
+	 */
+	@Test
+	public void testPythonSideEffectsThroughNumpyViews() throws Exception {
+		// Each function is checked before any assertion, so a failure names every function that moved rather than only the first.
+		Map<String, Boolean> expected = new LinkedHashMap<>();
+		expected.put("store_through_element", true);
+		expected.put("store_through_slice", true);
+		expected.put("store_into_element_of_element", true);
+		expected.put("store_into_index_array_read", false);
+		expected.put("store_into_mask_read", false);
+		expected.put("store_into_sum", false);
+		expected.put("store_into_local", false);
+
+		// TODO: A read by a list literal copies too, but the engine reads `a[[0, 1]]` as a view
+		// (https://github.com/wala/ML/issues/1492), so a store into its result is a side-effect today.
+		expected.put("store_into_list_index_read", true);
+
+		List<String> wrong = new ArrayList<>();
+
+		for (Entry<String, Boolean> entry : expected.entrySet())
+			if (!entry.getValue().equals(getFunction(entry.getKey()).getHasPythonSideEffects()))
+				wrong.add(entry.getKey());
+
+		assertEquals("Each function writes its parameter exactly when it stores into a view of it.", List.of(), wrong);
 	}
 
 	/**
