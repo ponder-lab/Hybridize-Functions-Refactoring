@@ -1150,15 +1150,13 @@ class StaticShapeReadAnalysis {
 		if (type.equals(PythonTypes.slice))
 			return true;
 
-		if (!type.equals(PythonTypes.tuple))
-			return false;
-
-		for (Iterator<SSAInstruction> uses = defUse.getUses(key); uses.hasNext();)
-			if (uses.next() instanceof PythonPropertyWrite write && write.getObjectRef() == key
-					&& shapeDescriptors.containsKey(write.getValue())
-					&& defUse.getDef(write.getValue()) instanceof SSANewInstruction element
-					&& element.getConcreteType().equals(PythonTypes.slice))
-				return true;
+		if (type.equals(PythonTypes.tuple))
+			for (Iterator<SSAInstruction> uses = defUse.getUses(key); uses.hasNext();)
+				if (uses.next() instanceof PythonPropertyWrite write && write.getObjectRef() == key
+						&& shapeDescriptors.containsKey(write.getValue())
+						&& defUse.getDef(write.getValue()) instanceof SSANewInstruction element
+						&& element.getConcreteType().equals(PythonTypes.slice))
+					return true;
 
 		return false;
 	}

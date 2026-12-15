@@ -26,6 +26,12 @@ def store_constant(x):
     return tf.reduce_sum(x) * tf.constant(mask)
 
 
+def store_indexed(x):
+    mask = np.zeros((6, 3), dtype=np.float32)
+    mask[x.shape[1], :] = 1.0
+    return tf.reduce_sum(x) * tf.constant(mask)
+
+
 a = tf.ones((2, 4))
 b = tf.ones((2, 5))
 
@@ -37,3 +43,5 @@ assert float(tf.reduce_sum(store_extended(a))) == 8.0 * 12.0
 assert float(tf.reduce_sum(store_extended(b))) == 10.0 * 15.0
 assert float(tf.reduce_sum(store_constant(a))) == 8.0 * 6.0
 assert float(tf.reduce_sum(store_constant(b))) == 10.0 * 6.0
+assert float(tf.reduce_sum(store_indexed(a))) == 8.0 * 3.0
+assert float(tf.reduce_sum(store_indexed(b))) == 10.0 * 3.0

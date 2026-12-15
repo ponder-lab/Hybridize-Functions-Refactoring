@@ -14193,6 +14193,12 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertNotEquals("So `store_constant`'s signature is not withheld for a statically-read axis.",
 				Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES),
 				storeConstant.getInferredInputSignatureAbsenceReason());
+
+		// TODO: `store_indexed`'s store is keyed by a tuple holding `x.shape[1]` as an index, not as a slice bound, so it is no slice-bound
+		// sink. Under a wildcard the index is None, which NumPy takes as a new axis, so the store silently writes every row:
+		// https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1386.
+		assertFalse("`store_indexed` indexes its store by `x.shape[1]`, which bounds no slice.",
+				getFunction("store_indexed").getHasUnresolvedStaticallyReadAxes());
 	}
 
 	/**
