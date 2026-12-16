@@ -4412,11 +4412,13 @@ public class Function {
 	}
 
 	/**
-	 * The parameter slots of {@code node} that only Python scalars reach, as {@link #inferPrimitiveParameters} classifies them: the
+	 * The parameter slots of {@code node} that only Python scalars reach, much as {@link #inferPrimitiveParameters} classifies them: the
 	 * parameter's points-to set is non-empty and every value in it is a primitive ({@link #isPrimitiveValue(InstanceKey, boolean)},
 	 * booleans counted), its argument is aligned at every call site ({@link #isArgumentAlignedAtEveryCallSite}), and no call site passes it
 	 * an argument with no abstract value ({@link #isArgumentKnownAtEveryCallSite}), so that the points-to set holds every value it
-	 * receives. A tensor parameter, and one whose points-to set is empty, are not among them.
+	 * receives. A tensor parameter, and one whose points-to set is empty, are not among them. Unlike {@link #inferPrimitiveParameters},
+	 * which a value the analysis does not see (wala/ML#1339) leaves free to call a parameter primitive, a slot that may take such a value
+	 * is not among them either, since its points-to set then does not hold every value it receives.
 	 *
 	 * @param node The call-graph node whose parameters are examined.
 	 * @param nodes Every call-graph node of this {@link Function}, whose callers are examined.
