@@ -6109,6 +6109,7 @@ public class Function {
 			// TODO: I wonder if ir.getParameterValueNumbers() returns kwargs as well.
 			for (int paramInx = this.isMethod() ? 2 : 1; paramInx < ir.getNumberOfParameters(); paramInx++) {
 				boolean allInstancesArePrimitive = true;
+				boolean seenInstance = false;
 
 				int value = ir.getParameter(paramInx);
 				PointerKey pointerKeyForLocal = pointerAnalysis.getHeapModel().getPointerKeyForLocal(nodeRepresentingThisFunction, value);
@@ -6119,12 +6120,21 @@ public class Function {
 				for (InstanceKey instanceKey : pointsToSet) {
 					LOG.info("Parameter of: " + this + " with index: " + paramInx + " points to: " + instanceKey + ".");
 
+					// A value the analysis does not see, such as one a parsed configuration may hold in place of a default
+					// (wala/ML#1339), may be like any value it does see, so it rules no primitive out. Beside a primitive, it also keeps
+					// the parameter from being invariant, since the set then holds more than one key.
+					if (PythonSSAPropagationCallGraphBuilder.isUnknownValue(instanceKey)) {
+						subMonitor.worked(1);
+						continue;
+					}
+
+					seenInstance = true;
 					allInstancesArePrimitive &= containsPrimitive(instanceKey, this.getIgnoreBooleans(), pointerAnalysis,
 							subMonitor.split(1));
 					subMonitor.worked(1);
 				}
 
-				if (!pointsToSet.isEmpty() && allInstancesArePrimitive && !this.isDefaultedUnsuppliedPrimitive(paramInx)
+				if (seenInstance && allInstancesArePrimitive && !this.isDefaultedUnsuppliedPrimitive(paramInx)
 						&& !(isInvariantPrimitive(paramInx, nodes, pointerAnalysis)
 								&& this.isArgumentAlignedAtEveryCallSite(paramInx, nodes, callGraph))) {
 					LOG.info(this + " likely has a primitive parameter.");

@@ -7721,6 +7721,23 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * {@code scale} takes a rate that a parsed configuration's {@code get} supplies with a default, as TensorSpeech-TensorFlowASR's
+	 * featurizer reads its sample rate. The analysis reads the default beside a value it does not see (wala/ML#1339), since the
+	 * configuration may hold another rate, so the rate may vary between calls and {@code scale} has a primitive parameter.
+	 * {@code scale_fixed} takes the same rate as a literal at its only call, so its parameter is invariant and it converts.
+	 */
+	@Test
+	public void testPrimitiveParameterBesideUnseenValue() throws Exception {
+		Function scale = getFunction("scale");
+		assertEquals("A rate a configuration may replace is a primitive parameter.", TRUE, scale.getHasPrimitiveParameter());
+		assertNotNull(scale.getEntryMatchingFailure(HAS_PRIMITIVE_PARAMETERS));
+		assertTrue("`scale` is not converted.", scale.getTransformations().isEmpty());
+
+		Function fixed = getFunction("scale_fixed");
+		assertEquals("A literal rate at the only call is invariant.", P1, fixed.getPassingPrecondition());
+	}
+
+	/**
 	 * {@code Layer.add_loss} appends to the layer's losses (https://github.com/wala/ML/issues/1095), so a {@code call} that registers a
 	 * loss writes the layer, an object that outlives the call. {@code Var.call} adds a loss to its own layer, {@code Outer.call} reaches
 	 * that write by calling its inner {@code Var}, and {@code Vae.call} adds one to a subclassed {@code tf.keras.Model}. Each has a Python
