@@ -21,6 +21,7 @@ import static edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure.INFERR
 import static edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure.IS_RECURSIVE;
 import static edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure.NARROWING_CHANGES_STATICALLY_READ_SHAPE;
 import static edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure.NARROWING_WOULD_DROP_SPEC_TEXT;
+import static edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure.PRIMITIVE_PARAMETER_NOT_ESTABLISHED_TO_VARY;
 import static edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure.SUPPLIED_INPUT_SIGNATURE_DISAGREES_WITH_CALLS;
 import static edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure.SUPPLIED_INPUT_SIGNATURE_EXPORTED;
 import static edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure.SUPPLIED_INPUT_SIGNATURE_SHARED_BY_NAME;
@@ -5885,12 +5886,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertTrue(function.isHybrid());
 		assertTrue(function.getHasTensorParameter());
 		assertEquals(OPTIMIZE_HYBRID_FUNCTION, function.getRefactoring());
-		assertNotNull(function.getPassingPrecondition());
-		assertEquals(P3, function.getPassingPrecondition());
-		assertFalse(function.getTransformations().isEmpty());
-		assertEquals(singleton(Transformation.CONVERT_TO_EAGER), function.getTransformations());
-		assertFalse(function.getStatus().hasError());
-		assertNull(function.getEntryMatchingFailure(HAS_NO_PRIMITIVE_PARAMETERS));
+		// The tuple's primitive takes one value, so it isn't established to vary, and the decorator stays.
+		assertKeptForUnestablishedPrimitive(function);
 	}
 
 	/**
@@ -5903,12 +5900,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertTrue(function.isHybrid());
 		assertTrue(function.getHasTensorParameter());
 		assertEquals(OPTIMIZE_HYBRID_FUNCTION, function.getRefactoring());
-		assertNotNull(function.getPassingPrecondition());
-		assertEquals(PreconditionSuccess.P3, function.getPassingPrecondition());
-		assertFalse(function.getTransformations().isEmpty());
-		assertEquals(singleton(CONVERT_TO_EAGER), function.getTransformations());
-		assertFalse(function.getStatus().hasError());
-		assertNull(function.getEntryMatchingFailure(HAS_NO_PRIMITIVE_PARAMETERS));
+		// The tuple's primitive takes one value, so it isn't established to vary, and the decorator stays.
+		assertKeptForUnestablishedPrimitive(function);
 	}
 
 	/**
@@ -5969,16 +5962,11 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 		assertTrue(function.isHybrid());
 		assertTrue(function.getHasTensorParameter());
-		assertTrue(function.getHasPrimitiveParameter());
 		// FIXME: This is a strange case. We use type hints for tf.Tensor on primitives. Since they're cast automatically, we shouldn't
 		// consider this parameter as a primitive.
 		assertEquals(OPTIMIZE_HYBRID_FUNCTION, function.getRefactoring());
-		assertNotNull(function.getPassingPrecondition());
-		assertEquals(P3, function.getPassingPrecondition());
-		assertFalse(function.getTransformations().isEmpty());
-		assertEquals(singleton(CONVERT_TO_EAGER), function.getTransformations());
-		assertFalse(function.getStatus().hasError());
-		assertNull(function.getEntryMatchingFailure(HAS_NO_PRIMITIVE_PARAMETERS));
+		// The tuple's primitive takes one value, so it isn't established to vary, and the decorator stays.
+		assertKeptForUnestablishedPrimitive(function);
 	}
 
 	/**
@@ -13257,8 +13245,9 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	/**
 	 * Issue 1025, reduced from tf-image's {@code random_pad_to_square} under {@code @convert_type}. The primitive {@code max_extend} is
 	 * always its default, but the decorator's wrapper forwards it through {@code *args}, so the call reaching the function has an unpacked
-	 * argument at or before the parameter's slot, and P3 de-hybridizes the function. The parameter points to that one constant, but past
-	 * the unpack its points-to set needn't hold every value it receives, so it isn't exempt.
+	 * argument at or before the parameter's slot. The parameter points to that one constant, but past the unpack its points-to set needn't
+	 * hold every value it receives, so it isn't exempt, and it is a primitive parameter. One constant doesn't establish that it varies,
+	 * though, so P3 doesn't de-hybridize the function.
 	 */
 	@Test
 	public void testInvariantPrimitiveConvertTypeForwarding() throws Exception {
@@ -13268,8 +13257,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertTrue(function.isHybrid());
 		// TODO: Keep the decorator once the alignment past an unpacked argument is determined (https://github.com/wala/ML/issues/751).
 		assertEquals("`max_extend` is always 0.1, but it is a primitive parameter.", TRUE, function.getHasPrimitiveParameter());
-		assertTrue(function.getTransformations().contains(Transformation.CONVERT_TO_EAGER));
-		assertEquals(P3, function.getPassingPrecondition());
+		assertKeptForUnestablishedPrimitive(function);
 	}
 
 	/**
@@ -13400,6 +13388,45 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * A primitive that may vary but isn't established to, here an {@code int} of unknown value from {@code len}, keeps the developer's
+	 * decorator, since removing it is a change the analysis can't justify. Converting on such a primitive is still declined. Reduced from
+	 * Unsupervised-ASR's {@code train_G_supervised}.
+	 */
+	@Test
+	public void testUnestablishedPrimitiveKeepsHybrid() throws Exception {
+		Set<Function> functions = this.getFunctions();
+
+		for (String name : List.of("hybrid_step", "relayed_step", "paired_step", "appended_step", "cyclic_step")) {
+			Function function = findFunction(functions, name);
+			assertEquals(name, TRUE, function.getHasPrimitiveParameter());
+			assertKeptForUnestablishedPrimitive(function);
+		}
+
+		Function eager = findFunction(functions, "eager_step");
+		assertEquals(TRUE, eager.getHasPrimitiveParameter());
+		assertFalse(eager.getTransformations().contains(Transformation.CONVERT_TO_HYBRID));
+		assertNotNull(eager.getEntryMatchingFailure(HAS_PRIMITIVE_PARAMETERS));
+	}
+
+	/**
+	 * Asserts that the given hybrid {@link Function} has a primitive parameter not established to vary, and so keeps its decorator: it
+	 * selects no transformation, passes no precondition and reports
+	 * {@link PreconditionFailure#PRIMITIVE_PARAMETER_NOT_ESTABLISHED_TO_VARY}, not {@link PreconditionFailure#HAS_NO_PRIMITIVE_PARAMETERS}.
+	 *
+	 * @param function The {@link Function} in question.
+	 */
+	private static void assertKeptForUnestablishedPrimitive(Function function) {
+		String name = function.getIdentifier();
+		assertTrue(name, function.isHybrid());
+		assertEquals(name, TRUE, function.getHasPrimitiveParameter());
+		assertEquals(name, FALSE, function.getHasEstablishedVaryingPrimitiveParameter());
+		assertTrue(name, function.getTransformations().isEmpty());
+		assertNull(name, function.getPassingPrecondition());
+		assertNotNull(name, function.getEntryMatchingFailure(PRIMITIVE_PARAMETER_NOT_ESTABLISHED_TO_VARY));
+		assertNull(name, function.getEntryMatchingFailure(HAS_NO_PRIMITIVE_PARAMETERS));
+	}
+
+	/**
 	 * An object of a program class, allocated once, with a primitive field: {@code tf.function} keys it by its identity, so the field never
 	 * causes a retrace, and it's no primitive parameter (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1048). The
 	 * hybrid {@code hybrid_apply} isn't de-hybridized under P3, and the eager {@code eager_apply} is converted. Formerly the control for
@@ -13426,7 +13453,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * for, so the set isn't complete. In {@code scaled}, that call has its own calling context, in which the parameter points to nothing;
 	 * {@code relayed} is reached from one call site whose argument points to nothing in one of its caller's contexts. {@code defaulted}'s
 	 * default has no abstract value, so the parameter points to nothing in the context of the call that omits it. A list is mutable, so
-	 * {@code listed}'s list of constants isn't a fixed value either.
+	 * {@code listed}'s list of constants isn't a fixed value either. Each is a primitive parameter, but none is known to take two distinct
+	 * values, so none is de-hybridized.
 	 */
 	@Test
 	public void testUnknownPrimitiveValueSetUnchanged() throws Exception {
@@ -13435,8 +13463,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		for (String name : List.of("scaled", "relayed", "defaulted", "listed")) {
 			Function function = findFunction(functions, name);
 			assertEquals(name + " has a primitive parameter.", TRUE, function.getHasPrimitiveParameter());
-			assertTrue(name, function.getTransformations().contains(Transformation.CONVERT_TO_EAGER));
-			assertEquals(name, P3, function.getPassingPrecondition());
+			assertKeptForUnestablishedPrimitive(function);
 		}
 	}
 
@@ -20424,7 +20451,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 	/**
 	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: a hybrid method exported as a SavedModel signature,
-	 * called with a tensor at one call and a Python int at another, gets no scalar specification, since its parameter is tensor-typed and
+	 * called with a tensor at one call and Python ints at others, gets no scalar specification, since its parameter is tensor-typed and
 	 * only a function with no tensor parameter is admitted. It is kept hybrid with {@link PreconditionFailure#IS_SAVED_MODEL_SIGNATURE},
 	 * and inference is not attempted.
 	 */
