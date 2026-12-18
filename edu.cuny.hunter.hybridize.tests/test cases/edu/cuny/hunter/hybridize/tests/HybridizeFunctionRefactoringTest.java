@@ -7725,37 +7725,35 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 	/**
 	 * A decorated instance method keeps one trace cache per instance, so a primitive each instance always passes the same value for doesn't
-	 * retrace, whatever other instances pass (#1394). {@code Scaler.scale} and the Keras layer {@code Top.call} are called on two
-	 * instances, each with its own constant, and convert. {@code Shared.scale} is called on one instance with two constants, and
-	 * {@code Looped.scale} on instances allocated at one site in a loop, which the analysis can't tell apart, so both have a primitive
-	 * parameter.
+	 * retrace, whatever other instances pass (#1394). {@code Scaler.scale} and the Keras layers {@code Top.call} and {@code Abstract.call},
+	 * whose class also extends {@code abc.ABC}, are called on two instances, each with its own constant, and convert. {@code Shared.scale}
+	 * is called on one instance with two constants, and {@code Looped.scale} on instances allocated at one site in a loop, which the
+	 * analysis can't tell apart, so both have a primitive parameter. Instances that compare equal share one cache, since
+	 * {@code Function.__get__} finds an instance's cache by its hash and equality, so {@code Frozen.scale}, of a frozen {@code dataclass},
+	 * {@code Equal.scale}, whose class defines {@code __eq__} and {@code __hash__}, and {@code Pair.scale}, of a {@code namedtuple}
+	 * subclass, each called on two equal instances with two constants, have a primitive parameter too.
 	 * <p>
-	 * The instances of a {@code tf.experimental.ExtensionType} share one cache, so its methods should keep the union across instances. The
-	 * engine records no base for such a class (https://github.com/wala/ML/issues/1524), so {@code Wrapped.scale} is grouped per instance
-	 * today and has no primitive parameter.
+	 * The instances of a {@code tf.experimental.ExtensionType} share one cache too. The engine doesn't resolve that base
+	 * (https://github.com/wala/ML/issues/1524), and a class with an unresolved base keeps the union across instances, so
+	 * {@code Wrapped.scale} has a primitive parameter.
 	 */
 	@Test
 	public void testPrimitivePerInstance() throws Exception {
 		Set<Function> functions = this.getFunctions();
 
-		for (String identifier : List.of("Scaler.scale", "Top.call")) {
+		for (String identifier : List.of("Scaler.scale", "Top.call", "Abstract.call")) {
 			Function function = findFunction(functions, identifier);
 			assertEquals("`" + identifier + "` receives one constant per instance.", FALSE, function.getHasPrimitiveParameter());
 			assertEquals(P1, function.getPassingPrecondition());
 			assertEquals(Collections.singleton(Transformation.CONVERT_TO_HYBRID), function.getTransformations());
 		}
 
-		for (String identifier : List.of("Shared.scale", "Looped.scale")) {
+		for (String identifier : List.of("Shared.scale", "Looped.scale", "Frozen.scale", "Equal.scale", "Pair.scale", "Wrapped.scale")) {
 			Function function = findFunction(functions, identifier);
 			assertEquals("`" + identifier + "` receives two constants in one trace cache.", TRUE, function.getHasPrimitiveParameter());
 			assertNotNull(function.getEntryMatchingFailure(HAS_PRIMITIVE_PARAMETERS));
 			assertTrue(function.getTransformations().isEmpty());
 		}
-
-		// TODO: Expect a primitive parameter once the engine records the base (https://github.com/wala/ML/issues/1524).
-		Function wrapped = findFunction(functions, "Wrapped.scale");
-		assertEquals("`Wrapped.scale` is grouped per instance today.", FALSE, wrapped.getHasPrimitiveParameter());
-		assertNull(wrapped.getEntryMatchingFailure(HAS_PRIMITIVE_PARAMETERS));
 	}
 
 	/**
