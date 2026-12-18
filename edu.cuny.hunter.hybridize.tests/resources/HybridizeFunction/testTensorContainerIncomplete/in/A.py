@@ -15,4 +15,4 @@ def store(d, k, t):
     return read(d)
 
 
-store({}, os.environ.get("KEY", "a"), tf.ones([2]))
+store({}, os.environ["HOME"], tf.ones([2]))

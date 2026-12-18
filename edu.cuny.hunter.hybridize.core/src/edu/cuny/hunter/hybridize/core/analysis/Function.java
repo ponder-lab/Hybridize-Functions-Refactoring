@@ -4433,11 +4433,13 @@ public class Function {
 	}
 
 	/**
-	 * The parameter slots of {@code node} that only Python scalars reach, as {@link #inferPrimitiveParameters} classifies them: the
+	 * The parameter slots of {@code node} that only Python scalars reach, much as {@link #inferPrimitiveParameters} classifies them: the
 	 * parameter's points-to set is non-empty and every value in it is a primitive ({@link #isPrimitiveValue(InstanceKey, boolean)},
 	 * booleans counted), its argument is aligned at every call site ({@link #isArgumentAlignedAtEveryCallSite}), and no call site passes it
 	 * an argument with no abstract value ({@link #isArgumentKnownAtEveryCallSite}), so that the points-to set holds every value it
-	 * receives. A tensor parameter, and one whose points-to set is empty, are not among them.
+	 * receives. A tensor parameter, and one whose points-to set is empty, are not among them. Unlike {@link #inferPrimitiveParameters},
+	 * which a value the analysis does not see (wala/ML#1339) leaves free to call a parameter primitive, a slot that may take such a value
+	 * is not among them either, since its points-to set then does not hold every value it receives.
 	 *
 	 * @param node The call-graph node whose parameters are examined.
 	 * @param nodes Every call-graph node of this {@link Function}, whose callers are examined.
@@ -6141,6 +6143,7 @@ public class Function {
 			// TODO: I wonder if ir.getParameterValueNumbers() returns kwargs as well.
 			for (int paramInx = this.isMethod() ? 2 : 1; paramInx < ir.getNumberOfParameters(); paramInx++) {
 				boolean allInstancesArePrimitive = true;
+				boolean seenInstance = false;
 
 				int value = ir.getParameter(paramInx);
 				PointerKey pointerKeyForLocal = pointerAnalysis.getHeapModel().getPointerKeyForLocal(nodeRepresentingThisFunction, value);
@@ -6151,12 +6154,21 @@ public class Function {
 				for (InstanceKey instanceKey : pointsToSet) {
 					LOG.info("Parameter of: " + this + " with index: " + paramInx + " points to: " + instanceKey + ".");
 
+					// A value the analysis does not see, such as one a parsed configuration may hold in place of a default
+					// (wala/ML#1339), may be like any value it does see, so it rules no primitive out. Beside a primitive, it also keeps
+					// the parameter from being invariant, since the set then holds more than one key.
+					if (PythonSSAPropagationCallGraphBuilder.isUnknownValue(instanceKey)) {
+						subMonitor.worked(1);
+						continue;
+					}
+
+					seenInstance = true;
 					allInstancesArePrimitive &= containsPrimitive(instanceKey, this.getIgnoreBooleans(), pointerAnalysis,
 							subMonitor.split(1));
 					subMonitor.worked(1);
 				}
 
-				if (!pointsToSet.isEmpty() && allInstancesArePrimitive && !this.isDefaultedUnsuppliedPrimitive(paramInx)
+				if (seenInstance && allInstancesArePrimitive && !this.isDefaultedUnsuppliedPrimitive(paramInx)
 						&& !(isInvariantPrimitive(paramInx, nodes, pointerAnalysis)
 								&& this.isArgumentAlignedAtEveryCallSite(paramInx, nodes, callGraph))) {
 					LOG.info(this + " likely has a primitive parameter.");
