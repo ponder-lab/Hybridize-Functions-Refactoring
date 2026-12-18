@@ -6131,6 +6131,9 @@ public class Function {
 		if (nodes.isEmpty())
 			throw new CantInferPrimitiveParametersException("Can't infer primitive parameters of " + this + " without a call graph node.");
 
+		// A decorated instance method keeps one trace cache per instance, so a primitive's values are compared per instance (#1394).
+		Collection<Set<CGNode>> traceCaches = this.groupNodesByTraceCache(nodes, callGraph, pointerAnalysis);
+
 		subMonitor.beginTask("Examining nodes...", nodes.size());
 
 		for (CGNode nodeRepresentingThisFunction : nodes) {
@@ -6169,12 +6172,12 @@ public class Function {
 				}
 
 				if (seenInstance && allInstancesArePrimitive && !this.isDefaultedUnsuppliedPrimitive(paramInx)
-						&& !(isInvariantPrimitive(paramInx, nodes, pointerAnalysis)
+						&& !(isInvariantPrimitive(paramInx, traceCaches, pointerAnalysis)
 								&& this.isArgumentAlignedAtEveryCallSite(paramInx, nodes, callGraph))) {
 					LOG.info(this + " likely has a primitive parameter.");
 					this.hasPrimitiveParameter = TRUE;
 
-					if (this.bindsDistinctPrimitiveConstants(paramInx, nodes, pointerAnalysis)) {
+					if (this.bindsDistinctPrimitiveConstants(paramInx, traceCaches, pointerAnalysis)) {
 						LOG.info(this + " has a primitive parameter established to vary.");
 						this.hasEstablishedVaryingPrimitiveParameter = TRUE;
 						subMonitor.done();
@@ -6199,34 +6202,258 @@ public class Function {
 	}
 
 	/**
+	 * The last segments of the engine type names of the TensorFlow bases whose subclasses' instances may share one trace cache. A
+	 * {@code tf.function} method of a {@code CompositeTensor} subclass is bound with {@code MethodType}, so every instance shares one trace
+	 * cache, which keys the instance by its type spec rather than its identity. {@code TensorShape}, {@code TypeSpec} and {@code DType}
+	 * define {@code __eq__} and {@code __hash__}, so equal instances of their subclasses share one cache. The engine resolves no
+	 * {@code CompositeTensor} base yet (https://github.com/wala/ML/issues/1524), so a class extending one has an unresolved base, which
+	 * also keeps the union.
+	 */
+	private static final Set<String> SHARED_TENSORFLOW_BASE_NAMES = Set.of("CompositeTensor", "AutoCompositeTensor", "ExtensionType",
+			"BatchableExtensionType", "Dataset", "DatasetV2", "Iterator", "OwnedIterator", "RaggedTensor", "SparseTensor", "LinearOperator",
+			"TensorShape", "TypeSpec", "TensorSpec", "BoundedTensorSpec", "DType");
+
+	/**
+	 * The engine type names, other than the program's classes and TensorFlow's, of the bases that compare their instances by identity.
+	 */
+	private static final Set<String> IDENTITY_BASE_TYPE_NAMES = Set.of("Lobject", "LRoot");
+
+	/**
+	 * The bases, as a class statement writes them, that the engine doesn't resolve but that compare their instances by identity.
+	 */
+	private static final Set<String> IDENTITY_UNRESOLVED_BASE_NAMES = Set.of("object", "abc.ABC", "ABC");
+
+	/**
+	 * The methods whose definition in a class may make its instances compare by value.
+	 */
+	private static final Set<String> EQUALITY_METHOD_NAMES = Set.of("__eq__", "__hash__");
+
+	/**
+	 * The text that ends a module's part of an engine type name of the program.
+	 */
+	private static final String MODULE_SUFFIX = ".py/";
+
+	/**
+	 * The start of the engine type names of TensorFlow's summary classes.
+	 */
+	private static final String TENSORFLOW_TYPE_PREFIX = "Ltensorflow/";
+
+	/**
+	 * Groups the given nodes of this {@link Function} by the trace cache their calls reach once it is decorated. TensorFlow keeps one cache
+	 * per instance for a decorated instance method, through {@code Function.__get__}, so a value one instance receives doesn't retrace
+	 * another instance's calls. The instance is the points-to set of {@code self}, the IR's parameter after the function object, which
+	 * holds every instance a body node is invoked on (#1394). A node whose {@code self} may be several instances contributes to each of
+	 * them, and an instance key standing for many runtime instances, such as one allocated in a loop, gathers all their values, so the
+	 * grouping is conservative.
+	 * <p>
+	 * Everything else shares one cache, and so forms one group: a function outside a class body, a {@code staticmethod} or a
+	 * {@code classmethod}, a method whose instances may share a cache, as {@link #mayShareTraceCacheAcrossInstances} decides, and a method
+	 * one of whose nodes has a {@code self} the analysis does not see.
+	 *
+	 * @param nodes The {@link CGNode}s representing this {@link Function}, one per calling context.
+	 * @param callGraph The call graph, whose class hierarchy holds the engine's classes.
+	 * @param pointerAnalysis The {@link PointerAnalysis} for the given nodes.
+	 * @return The given nodes, grouped by trace cache.
+	 * @throws CoreException If this function's declaring class can't be determined.
+	 */
+	private Collection<Set<CGNode>> groupNodesByTraceCache(Set<CGNode> nodes, CallGraph callGraph,
+			PointerAnalysis<InstanceKey> pointerAnalysis) throws CoreException {
+		List<Set<CGNode>> shared = List.of(nodes);
+
+		if (!this.isMethod() || !(this.getFunctionDefinition().getFunctionDef().parent instanceof ClassDef) || this.isStaticOrClassMethod()
+				|| this.mayShareTraceCacheAcrossInstances(callGraph))
+			return shared;
+
+		Map<InstanceKey, Set<CGNode>> nodesByInstance = new LinkedHashMap<>();
+
+		for (CGNode node : nodes) {
+			IR ir = node.getIR();
+
+			if (ir.getNumberOfParameters() < 2)
+				return shared;
+
+			PointerKey self = pointerAnalysis.getHeapModel().getPointerKeyForLocal(node, ir.getParameter(1));
+			OrdinalSet<InstanceKey> instances = pointerAnalysis.getPointsToSet(self);
+
+			if (instances.isEmpty())
+				return shared;
+
+			for (InstanceKey instance : instances) {
+				if (PythonSSAPropagationCallGraphBuilder.isUnknownValue(instance))
+					return shared;
+
+				nodesByInstance.computeIfAbsent(instance, k -> new LinkedHashSet<>()).add(node);
+			}
+		}
+
+		return nodesByInstance.values();
+	}
+
+	/**
+	 * Returns true iff this function is decorated with {@code staticmethod} or {@code classmethod}, compared by the decorator's spelling.
+	 *
+	 * @return True iff a decorator of this function is spelled {@code staticmethod} or {@code classmethod}.
+	 */
+	// TODO: Recognize an alias of `staticmethod`, such as `builtins.staticmethod`, whose first argument isn't an instance.
+	private boolean isStaticOrClassMethod() {
+		decoratorsType[] decorators = this.getFunctionDefinition().getFunctionDef().decs;
+
+		if (decorators != null)
+			for (decoratorsType decorator : decorators) {
+				String name = NodeUtils.getRepresentationString(decorator.func);
+
+				if ("staticmethod".equals(name) || "classmethod".equals(name))
+					return true;
+			}
+
+		return false;
+	}
+
+	/**
+	 * Returns true iff the instances of this method's class may share one trace cache, so that their primitive values must be compared
+	 * together. {@code Function.__get__} keeps its per-instance caches in a {@code WeakKeyDictionary}, which finds an instance by its hash
+	 * and equality, so instances that compare equal share a cache, and a {@code CompositeTensor} instance is bound with {@code MethodType}
+	 * to the one cache of the function. Every class {@link #getClassAndBaseNames(IClassHierarchy, TypeName)} walks from the enclosing class
+	 * must then be shown to compare its instances by identity:
+	 * <ul>
+	 * <li>A class of this function's module is found in the module's source, carries no decorator, such as {@code dataclass}, and neither
+	 * defines nor assigns {@code __eq__} or {@code __hash__} in its body.</li>
+	 * <li>Any other class is {@code object} or a TensorFlow summary class other than one of {@link #SHARED_TENSORFLOW_BASE_NAMES}.</li>
+	 * <li>No class has a base the engine doesn't resolve ({@link IPythonClass#getUnresolvedBaseNames()}), such as a {@code namedtuple},
+	 * other than {@code object} and {@code abc.ABC}.</li>
+	 * </ul>
+	 * A class of another module of the program isn't examined, so it is taken to share.
+	 *
+	 * @param callGraph The call graph, whose class hierarchy holds the engine's classes.
+	 * @return True unless every class of the walk is shown to compare its instances by identity.
+	 * @throws CoreException If this function's declaring class can't be determined.
+	 */
+	// TODO: Ask the engine whether a class is a `CompositeTensor` once it records those bases (https://github.com/wala/ML/issues/1524).
+	private boolean mayShareTraceCacheAcrossInstances(CallGraph callGraph) throws CoreException {
+		String functionTypeName = this.getDeclaringClass().getName().toString();
+		String classTypeName = functionTypeName.substring(0, functionTypeName.lastIndexOf('/'));
+		int moduleEnd = classTypeName.indexOf(MODULE_SUFFIX);
+
+		if (moduleEnd < 0)
+			return true;
+
+		String modulePrefix = classTypeName.substring(0, moduleEnd + MODULE_SUFFIX.length());
+		if (!(this.getFunctionDefinition().getContainingModule() instanceof Module module))
+			return true;
+
+		IClassHierarchy classHierarchy = callGraph.getClassHierarchy();
+
+		for (TypeName name : getClassAndBaseNames(classHierarchy, TypeName.string2TypeName(classTypeName))) {
+			String string = name.toString();
+
+			if (string.startsWith(TENSORFLOW_TYPE_PREFIX)
+					&& SHARED_TENSORFLOW_BASE_NAMES.contains(string.substring(string.lastIndexOf('/') + 1)))
+				return true;
+
+			IClass cls = classHierarchy.lookupClass(TypeReference.findOrCreate(PythonTypes.pythonLoader, name));
+
+			if (cls instanceof IPythonClass pythonClass
+					&& !IDENTITY_UNRESOLVED_BASE_NAMES.containsAll(pythonClass.getUnresolvedBaseNames()))
+				return true;
+
+			if (string.startsWith(modulePrefix)) {
+				List<ClassDef> classDefs = new ArrayList<>();
+				findClassDefs(module.body, string.substring(modulePrefix.length()).split("/"), 0, classDefs);
+
+				if (classDefs.isEmpty() || classDefs.stream().anyMatch(Function::mayCompareByValue))
+					return true;
+			} else if (!IDENTITY_BASE_TYPE_NAMES.contains(string) && !string.startsWith(TENSORFLOW_TYPE_PREFIX))
+				return true;
+		}
+
+		return false;
+	}
+
+	/**
+	 * Adds to the given list every class statement the given path of class names names, starting at the given index in the given body.
+	 *
+	 * @param body The statements to look in.
+	 * @param path The names of the classes, outermost first.
+	 * @param index The index in the path of the class to look for in the given body.
+	 * @param classDefs The class statements found.
+	 */
+	private static void findClassDefs(stmtType[] body, String[] path, int index, List<ClassDef> classDefs) {
+		if (body == null)
+			return;
+
+		for (stmtType statement : body)
+			if (statement instanceof ClassDef classDef && classDef.name instanceof NameTok nameTok && path[index].equals(nameTok.id))
+				if (index == path.length - 1)
+					classDefs.add(classDef);
+				else
+					findClassDefs(classDef.body, path, index + 1, classDefs);
+	}
+
+	/**
+	 * Returns true iff the given class statement may make its instances compare by value: it carries a decorator, such as
+	 * {@code dataclass}, or its body defines or assigns {@code __eq__} or {@code __hash__}.
+	 *
+	 * @param classDef The class statement.
+	 * @return True iff the class may compare its instances other than by identity.
+	 */
+	private static boolean mayCompareByValue(ClassDef classDef) {
+		if (classDef.decs != null && classDef.decs.length > 0)
+			return true;
+
+		if (classDef.body != null)
+			for (stmtType statement : classDef.body) {
+				if (statement instanceof FunctionDef def && def.name instanceof NameTok nameTok
+						&& EQUALITY_METHOD_NAMES.contains(nameTok.id))
+					return true;
+
+				if (statement instanceof Assign assign && assign.targets != null)
+					for (exprType target : assign.targets)
+						if (target instanceof Name targetName && EQUALITY_METHOD_NAMES.contains(targetName.id))
+							return true;
+			}
+
+		return false;
+	}
+
+	/**
 	 * Returns true iff the parameter at the given IR parameter index may take at least two distinct primitive constants in the same
 	 * position, its points-to sets in the given calling contexts together holding both, so that its value is established to vary. A
 	 * position is the parameter itself or an element of a list or a tuple it receives, which {@code tf.function} keys by its contents, so
 	 * {@code (t, 1)} and {@code (t, 2)} vary while one {@code (1, 2)} doesn't. A Python scalar of unknown value, the engine's one key per
 	 * scalar type (wala/ML#1148), is not a known value and establishes nothing.
+	 * <p>
+	 * The constants are compared within one trace cache at a time, since a value one cache sees doesn't retrace another, as
+	 * {@link #groupNodesByTraceCache} groups the nodes.
 	 *
 	 * @param irParamIndex The IR parameter index examined by {@link #inferPrimitiveParameters}.
-	 * @param nodes The {@link CGNode}s representing this {@link Function}, one per calling context.
+	 * @param traceCaches The {@link CGNode}s representing this {@link Function}, one per calling context, grouped by the trace cache their
+	 *        calls reach.
 	 * @param pointerAnalysis The {@link PointerAnalysis} for the given nodes.
-	 * @return True iff some position of the parameter holds two or more distinct primitive constants.
+	 * @return True iff, for some trace cache, some position of the parameter holds two or more distinct primitive constants.
 	 */
-	private boolean bindsDistinctPrimitiveConstants(int irParamIndex, Set<CGNode> nodes, PointerAnalysis<InstanceKey> pointerAnalysis) {
-		Map<String, Set<InstanceKey>> constantsByPosition = new HashMap<>();
-		Set<List<Object>> seen = new HashSet<>();
+	private boolean bindsDistinctPrimitiveConstants(int irParamIndex, Collection<Set<CGNode>> traceCaches,
+			PointerAnalysis<InstanceKey> pointerAnalysis) {
+		for (Set<CGNode> nodes : traceCaches) {
+			Map<String, Set<InstanceKey>> constantsByPosition = new HashMap<>();
+			Set<List<Object>> seen = new HashSet<>();
 
-		for (CGNode node : nodes) {
-			IR ir = node.getIR();
+			for (CGNode node : nodes) {
+				IR ir = node.getIR();
 
-			if (irParamIndex >= ir.getNumberOfParameters())
-				continue;
+				if (irParamIndex >= ir.getNumberOfParameters())
+					continue;
 
-			PointerKey pointerKey = pointerAnalysis.getHeapModel().getPointerKeyForLocal(node, ir.getParameter(irParamIndex));
+				PointerKey pointerKey = pointerAnalysis.getHeapModel().getPointerKeyForLocal(node, ir.getParameter(irParamIndex));
 
-			for (InstanceKey instanceKey : pointerAnalysis.getPointsToSet(pointerKey))
-				this.collectPrimitiveConstants(instanceKey, "", pointerAnalysis, constantsByPosition, seen, new HashSet<>());
+				for (InstanceKey instanceKey : pointerAnalysis.getPointsToSet(pointerKey))
+					this.collectPrimitiveConstants(instanceKey, "", pointerAnalysis, constantsByPosition, seen, new HashSet<>());
+			}
+
+			if (constantsByPosition.values().stream().anyMatch(constants -> constants.size() > 1))
+				return true;
 		}
 
-		return constantsByPosition.values().stream().anyMatch(constants -> constants.size() > 1);
+		return false;
 	}
 
 	/**
@@ -6283,9 +6510,27 @@ public class Function {
 	 * (#1025, #1109). A computed Python scalar points to the engine's key for its type (wala/ML#1148, wala/ML#1149), not to a constant, so
 	 * a value that changes between calls, such as a loop counter, isn't exempt. A context in which the parameter points to nothing isn't
 	 * exempt either, since its value there is unknown.
+	 * <p>
+	 * The constant need only be the same within one trace cache, as {@link #groupNodesByTraceCache} groups the nodes: an instance method
+	 * keeps a cache per instance, so instances that each always pass their own constant don't retrace (#1394).
 	 *
 	 * @param irParamIndex The IR parameter index examined by {@link #inferPrimitiveParameters}.
-	 * @param nodes The {@link CGNode}s representing this {@link Function}, one per calling context.
+	 * @param traceCaches The {@link CGNode}s representing this {@link Function}, one per calling context, grouped by the trace cache their
+	 *        calls reach.
+	 * @param pointerAnalysis The {@link PointerAnalysis} for the given nodes.
+	 * @return True iff, in each trace cache, the parameter points to the same single {@link ConstantKey} in every one of its nodes.
+	 */
+	private static boolean isInvariantPrimitive(int irParamIndex, Collection<Set<CGNode>> traceCaches,
+			PointerAnalysis<InstanceKey> pointerAnalysis) {
+		return traceCaches.stream().allMatch(nodes -> isInvariantPrimitive(irParamIndex, nodes, pointerAnalysis));
+	}
+
+	/**
+	 * Returns true iff the parameter at the given IR parameter index points to exactly one {@link ConstantKey} in every one of the given
+	 * nodes, the same one in each.
+	 *
+	 * @param irParamIndex The IR parameter index examined by {@link #inferPrimitiveParameters}.
+	 * @param nodes The {@link CGNode}s of one trace cache.
 	 * @param pointerAnalysis The {@link PointerAnalysis} for the given nodes.
 	 * @return True iff the parameter points to the same single {@link ConstantKey} in every one of the given nodes.
 	 */
