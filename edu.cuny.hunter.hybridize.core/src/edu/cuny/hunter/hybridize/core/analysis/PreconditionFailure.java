@@ -575,7 +575,15 @@ public enum PreconditionFailure {
 	 *
 	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1364">Issue 1364</a>
 	 */
-	HAS_UNDETERMINABLE_DECORATOR(53);
+	HAS_UNDETERMINABLE_DECORATOR(53),
+
+	/**
+	 * P3 failure: the hybrid function has a primitive parameter, but no two distinct values of it are known, so its decorator, which may be
+	 * keeping it from retracing, is kept.
+	 *
+	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/pull/1392">Pull request 1392</a>
+	 */
+	PRIMITIVE_PARAMETER_NOT_ESTABLISHED_TO_VARY(54);
 
 	static {
 		// check that the codes are unique.

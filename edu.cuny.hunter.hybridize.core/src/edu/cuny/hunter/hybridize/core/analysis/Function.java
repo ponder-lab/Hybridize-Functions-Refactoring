@@ -2137,7 +2137,7 @@ public class Function {
 					if (this.getHybridizationParameters().hasInputSignatureParam())
 						this.addFailure(PreconditionFailure.HAS_SUPPLIED_INPUT_SIGNATURE, getSuppliedInputSignatureMessage(P3));
 					else
-						this.addFailure(PreconditionFailure.HAS_NO_PRIMITIVE_PARAMETERS,
+						this.addFailure(PreconditionFailure.PRIMITIVE_PARAMETER_NOT_ESTABLISHED_TO_VARY,
 								"This hybrid function's primitive parameter isn't known to take two distinct values, so it is kept hybrid.");
 				} else if (this.getHasPrimitiveParameter() != null) { // no primitive parameter.
 					if (this.getHasTensorComputation() != null && !this.getHasTensorComputation() && this.isTensorComputationUnresolved())

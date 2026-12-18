@@ -21,6 +21,7 @@ import static edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure.INFERR
 import static edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure.IS_RECURSIVE;
 import static edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure.NARROWING_CHANGES_STATICALLY_READ_SHAPE;
 import static edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure.NARROWING_WOULD_DROP_SPEC_TEXT;
+import static edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure.PRIMITIVE_PARAMETER_NOT_ESTABLISHED_TO_VARY;
 import static edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure.SUPPLIED_INPUT_SIGNATURE_DISAGREES_WITH_CALLS;
 import static edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure.SUPPLIED_INPUT_SIGNATURE_EXPORTED;
 import static edu.cuny.hunter.hybridize.core.analysis.PreconditionFailure.SUPPLIED_INPUT_SIGNATURE_SHARED_BY_NAME;
@@ -13409,7 +13410,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 	/**
 	 * Asserts that the given hybrid {@link Function} has a primitive parameter not established to vary, and so keeps its decorator: it
-	 * selects no transformation, passes no precondition and reports {@link PreconditionFailure#HAS_NO_PRIMITIVE_PARAMETERS}.
+	 * selects no transformation, passes no precondition and reports
+	 * {@link PreconditionFailure#PRIMITIVE_PARAMETER_NOT_ESTABLISHED_TO_VARY}, not {@link PreconditionFailure#HAS_NO_PRIMITIVE_PARAMETERS}.
 	 *
 	 * @param function The {@link Function} in question.
 	 */
@@ -13420,7 +13422,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertEquals(name, FALSE, function.getHasEstablishedVaryingPrimitiveParameter());
 		assertTrue(name, function.getTransformations().isEmpty());
 		assertNull(name, function.getPassingPrecondition());
-		assertNotNull(name, function.getEntryMatchingFailure(HAS_NO_PRIMITIVE_PARAMETERS));
+		assertNotNull(name, function.getEntryMatchingFailure(PRIMITIVE_PARAMETER_NOT_ESTABLISHED_TO_VARY));
+		assertNull(name, function.getEntryMatchingFailure(HAS_NO_PRIMITIVE_PARAMETERS));
 	}
 
 	/**
