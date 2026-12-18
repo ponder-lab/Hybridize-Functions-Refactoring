@@ -57,6 +57,32 @@ class Pair(collections.namedtuple("Pair", "a b")):
         return x * rate
 
 
+class Assigned:
+    __eq__ = Equal.__eq__
+    __hash__ = Equal.__hash__
+
+    def scale(self, x, rate):
+        return x * rate
+
+
+class Static:
+    @staticmethod
+    def scale(self, x, rate):
+        return x * rate
+
+
+class Klass:
+    @classmethod
+    def scale(self, x, rate):
+        return x * rate
+
+
+class Outer:
+    class Inner:
+        def scale(self, x, rate):
+            return x * rate
+
+
 class Wrapped(tf.experimental.ExtensionType):
     value: tf.Tensor
 
@@ -112,3 +138,23 @@ first_pair = Pair(1, 2)
 second_pair = Pair(1, 2)
 assert first_pair.scale(x, 2).numpy().tolist() == [2.0, 4.0]
 assert second_pair.scale(x, 3).numpy().tolist() == [3.0, 6.0]
+
+first_assigned = Assigned()
+second_assigned = Assigned()
+assert first_assigned.scale(x, 2).numpy().tolist() == [2.0, 4.0]
+assert second_assigned.scale(x, 3).numpy().tolist() == [3.0, 6.0]
+
+first_static = Static()
+second_static = Static()
+assert Static.scale(first_static, x, 2).numpy().tolist() == [2.0, 4.0]
+assert Static.scale(second_static, x, 3).numpy().tolist() == [3.0, 6.0]
+
+first_klass = Klass()
+second_klass = Klass()
+assert first_klass.scale(x, 2).numpy().tolist() == [2.0, 4.0]
+assert second_klass.scale(x, 3).numpy().tolist() == [3.0, 6.0]
+
+first_inner = Outer.Inner()
+second_inner = Outer.Inner()
+assert first_inner.scale(x, 2).numpy().tolist() == [2.0, 4.0]
+assert second_inner.scale(x, 3).numpy().tolist() == [3.0, 6.0]
