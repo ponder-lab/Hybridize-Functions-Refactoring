@@ -10,6 +10,11 @@ class Scaler:
         return x * rate
 
 
+class Dataset:
+    def scale(self, x, rate):
+        return x * rate
+
+
 class Shared:
     def scale(self, x, rate):
         return x * rate
@@ -65,6 +70,11 @@ first = Scaler()
 second = Scaler()
 assert first.scale(x, 2).numpy().tolist() == [2.0, 4.0]
 assert second.scale(x, 3).numpy().tolist() == [3.0, 6.0]
+
+first_dataset = Dataset()
+second_dataset = Dataset()
+assert first_dataset.scale(x, 2).numpy().tolist() == [2.0, 4.0]
+assert second_dataset.scale(x, 3).numpy().tolist() == [3.0, 6.0]
 
 shared = Shared()
 assert shared.scale(x, 2).numpy().tolist() == [2.0, 4.0]

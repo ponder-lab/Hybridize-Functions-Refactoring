@@ -7725,13 +7725,15 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 	/**
 	 * A decorated instance method keeps one trace cache per instance, so a primitive each instance always passes the same value for doesn't
-	 * retrace, whatever other instances pass (#1394). {@code Scaler.scale} and the Keras layers {@code Top.call} and {@code Abstract.call},
-	 * whose class also extends {@code abc.ABC}, are called on two instances, each with its own constant, and convert. {@code Shared.scale}
-	 * is called on one instance with two constants, and {@code Looped.scale} on instances allocated at one site in a loop, which the
-	 * analysis can't tell apart, so both have a primitive parameter. Instances that compare equal share one cache, since
-	 * {@code Function.__get__} finds an instance's cache by its hash and equality, so {@code Frozen.scale}, of a frozen {@code dataclass},
-	 * {@code Equal.scale}, whose class defines {@code __eq__} and {@code __hash__}, and {@code Pair.scale}, of a {@code namedtuple}
-	 * subclass, each called on two equal instances with two constants, have a primitive parameter too.
+	 * retrace, whatever other instances pass (#1394). {@code Scaler.scale}, {@code Dataset.scale}, of a program class that shares only its
+	 * name with {@code tf.data.Dataset}, and the Keras layers {@code Top.call} and {@code Abstract.call}, whose class also extends
+	 * {@code abc.ABC}, are called on two instances, each with its own constant, and convert. {@code Shared.scale} is called on one instance
+	 * with two constants, and {@code Looped.scale} on instances allocated at one site in a loop, which the analysis can't tell apart, so
+	 * both have a primitive parameter. Instances that compare equal share one cache, since {@code Function.__get__} finds an instance's
+	 * cache by its hash and equality, so {@code Frozen.scale}, of a frozen {@code dataclass}, and {@code Equal.scale}, whose class defines
+	 * {@code __eq__} and {@code __hash__}, each called on two equal instances with two constants, have a primitive parameter too.
+	 * {@code Pair.scale}, of a {@code namedtuple} subclass, keeps the union for the base the engine doesn't resolve; measured on TensorFlow
+	 * 2.9.3, such an instance can't be weakly referenced, so the decorated method raises.
 	 * <p>
 	 * The instances of a {@code tf.experimental.ExtensionType} share one cache too. The engine doesn't resolve that base
 	 * (https://github.com/wala/ML/issues/1524), and a class with an unresolved base keeps the union across instances, so
@@ -7741,7 +7743,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	public void testPrimitivePerInstance() throws Exception {
 		Set<Function> functions = this.getFunctions();
 
-		for (String identifier : List.of("Scaler.scale", "Top.call", "Abstract.call")) {
+		for (String identifier : List.of("Scaler.scale", "Dataset.scale", "Top.call", "Abstract.call")) {
 			Function function = findFunction(functions, identifier);
 			assertEquals("`" + identifier + "` receives one constant per instance.", FALSE, function.getHasPrimitiveParameter());
 			assertEquals(P1, function.getPassingPrecondition());

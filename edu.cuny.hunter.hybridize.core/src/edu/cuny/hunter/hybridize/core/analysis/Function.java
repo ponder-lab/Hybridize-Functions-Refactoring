@@ -6202,14 +6202,16 @@ public class Function {
 	}
 
 	/**
-	 * The last segments of the engine type names of the TensorFlow bases whose subclasses are {@code CompositeTensor}s. A
-	 * {@code tf.function} method of such a class is bound with {@code MethodType}, so every instance shares one trace cache, which keys the
-	 * instance by its type spec rather than its identity. The engine resolves none of these bases yet
-	 * (https://github.com/wala/ML/issues/1524), so a class extending one has an unresolved base, which also keeps the union.
+	 * The last segments of the engine type names of the TensorFlow bases whose subclasses' instances may share one trace cache. A
+	 * {@code tf.function} method of a {@code CompositeTensor} subclass is bound with {@code MethodType}, so every instance shares one trace
+	 * cache, which keys the instance by its type spec rather than its identity. {@code TensorShape}, {@code TypeSpec} and {@code DType}
+	 * define {@code __eq__} and {@code __hash__}, so equal instances of their subclasses share one cache. The engine resolves no
+	 * {@code CompositeTensor} base yet (https://github.com/wala/ML/issues/1524), so a class extending one has an unresolved base, which
+	 * also keeps the union.
 	 */
-	private static final Set<String> COMPOSITE_TENSOR_BASE_NAMES = Set.of("CompositeTensor", "AutoCompositeTensor", "ExtensionType",
-			"BatchableExtensionType", "Dataset", "DatasetV2", "Iterator", "OwnedIterator", "RaggedTensor", "SparseTensor",
-			"LinearOperator");
+	private static final Set<String> SHARED_TENSORFLOW_BASE_NAMES = Set.of("CompositeTensor", "AutoCompositeTensor", "ExtensionType",
+			"BatchableExtensionType", "Dataset", "DatasetV2", "Iterator", "OwnedIterator", "RaggedTensor", "SparseTensor", "LinearOperator",
+			"TensorShape", "TypeSpec", "TensorSpec", "BoundedTensorSpec", "DType");
 
 	/**
 	 * The engine type names, other than the program's classes and TensorFlow's, of the bases that compare their instances by identity.
@@ -6316,7 +6318,7 @@ public class Function {
 	 * <ul>
 	 * <li>A class of this function's module is found in the module's source, carries no decorator, such as {@code dataclass}, and neither
 	 * defines nor assigns {@code __eq__} or {@code __hash__} in its body.</li>
-	 * <li>Any other class is {@code object} or a TensorFlow summary class other than a {@code CompositeTensor} one.</li>
+	 * <li>Any other class is {@code object} or a TensorFlow summary class other than one of {@link #SHARED_TENSORFLOW_BASE_NAMES}.</li>
 	 * <li>No class has a base the engine doesn't resolve ({@link IPythonClass#getUnresolvedBaseNames()}), such as a {@code namedtuple},
 	 * other than {@code object} and {@code abc.ABC}.</li>
 	 * </ul>
@@ -6344,7 +6346,8 @@ public class Function {
 		for (TypeName name : getClassAndBaseNames(classHierarchy, TypeName.string2TypeName(classTypeName))) {
 			String string = name.toString();
 
-			if (COMPOSITE_TENSOR_BASE_NAMES.contains(string.substring(string.lastIndexOf('/') + 1)))
+			if (string.startsWith(TENSORFLOW_TYPE_PREFIX)
+					&& SHARED_TENSORFLOW_BASE_NAMES.contains(string.substring(string.lastIndexOf('/') + 1)))
 				return true;
 
 			IClass cls = classHierarchy.lookupClass(TypeReference.findOrCreate(PythonTypes.pythonLoader, name));
