@@ -57,9 +57,17 @@ class Pair(collections.namedtuple("Pair", "a b")):
         return x * rate
 
 
+def _same_class(self, other):
+    return type(other) is type(self)
+
+
+def _constant_hash(self):
+    return 0
+
+
 class Assigned:
-    __eq__ = Equal.__eq__
-    __hash__ = Equal.__hash__
+    __eq__ = _same_class
+    __hash__ = _constant_hash
 
     def scale(self, x, rate):
         return x * rate
