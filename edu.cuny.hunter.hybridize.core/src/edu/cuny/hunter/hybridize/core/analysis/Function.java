@@ -1657,9 +1657,9 @@ public class Function {
 	private Boolean hasPrimitiveParameter;
 
 	/**
-	 * True iff one of the parameters that make {@link #hasPrimitiveParameter} true is established to vary: across its calling contexts, its
-	 * points-to sets hold at least two distinct primitive constants in the same position, the parameter itself or an element of a list, a
-	 * tuple or a dict it receives. A Python scalar of unknown value, the engine's one key per scalar type, establishes nothing. Only this
+	 * True iff one of the parameters that make {@link #hasPrimitiveParameter} true is established to vary: its points-to sets in its
+	 * calling contexts together hold at least two distinct primitive constants in the same position, the parameter itself or an element of
+	 * a list or a tuple it receives. A Python scalar of unknown value, the engine's one key per scalar type, establishes nothing. Only this
 	 * fact lets {@link PreconditionSuccess#P3} remove a developer's decorator; a primitive that merely may vary still refuses a conversion
 	 * ({@link PreconditionFailure#HAS_PRIMITIVE_PARAMETERS}).
 	 */
@@ -6187,11 +6187,11 @@ public class Function {
 	}
 
 	/**
-	 * Returns true iff the parameter at the given IR parameter index is bound to at least two distinct primitive constants in the same
-	 * position across the given calling contexts, so that its value is established to vary between calls. A position is the parameter
-	 * itself or an element of a list, a tuple or a dict it receives, which {@code tf.function} keys by its contents, so {@code (t, 1)} and
-	 * {@code (t, 2)} vary while one {@code (1, 2)} doesn't. A Python scalar of unknown value, the engine's one key per scalar type
-	 * (wala/ML#1148), is not a known value and establishes nothing.
+	 * Returns true iff the parameter at the given IR parameter index may take at least two distinct primitive constants in the same
+	 * position, its points-to sets in the given calling contexts together holding both, so that its value is established to vary. A
+	 * position is the parameter itself or an element of a list or a tuple it receives, which {@code tf.function} keys by its contents, so
+	 * {@code (t, 1)} and {@code (t, 2)} vary while one {@code (1, 2)} doesn't. A Python scalar of unknown value, the engine's one key per
+	 * scalar type (wala/ML#1148), is not a known value and establishes nothing.
 	 *
 	 * @param irParamIndex The IR parameter index examined by {@link #inferPrimitiveParameters}.
 	 * @param nodes The {@link CGNode}s representing this {@link Function}, one per calling context.
@@ -6200,7 +6200,7 @@ public class Function {
 	 */
 	private boolean bindsDistinctPrimitiveConstants(int irParamIndex, Set<CGNode> nodes, PointerAnalysis<InstanceKey> pointerAnalysis) {
 		Map<String, Set<InstanceKey>> constantsByPosition = new HashMap<>();
-		Set<InstanceKey> seen = new HashSet<>();
+		Set<List<Object>> seen = new HashSet<>();
 
 		for (CGNode node : nodes) {
 			IR ir = node.getIR();
@@ -6219,24 +6219,26 @@ public class Function {
 
 	/**
 	 * Adds the primitive constants the given {@link InstanceKey} takes on to the given map, under the position each occupies: the given
-	 * position for a constant, and a position extended by the field's name for an element of a list, a tuple or a dict. Other objects are
-	 * keyed by their identity, as {@link #containsPrimitive} treats them, so their fields aren't examined.
+	 * position for a constant, and a position extended by the index for an element of a list or a tuple. Only a numbered field is a
+	 * position. A field the engine records elements under when their position is unknown, such as the contents of {@code append}, holds the
+	 * elements of one value, not values of one position, so it establishes nothing; neither do a dict's elements. Other objects are keyed
+	 * by their identity, as {@link #containsPrimitive} treats them, so their fields aren't examined.
 	 *
 	 * @param instanceKey The {@link InstanceKey} in question.
 	 * @param position The position of the given {@link InstanceKey} within the parameter's value.
 	 * @param pointerAnalysis The {@link PointerAnalysis} corresponding to the given {@link InstanceKey}.
 	 * @param constantsByPosition The primitive constants found so far, by position.
-	 * @param seen The containers already examined.
+	 * @param seen The containers already examined, each with the position it was examined at.
 	 */
 	private void collectPrimitiveConstants(InstanceKey instanceKey, String position, PointerAnalysis<InstanceKey> pointerAnalysis,
-			Map<String, Set<InstanceKey>> constantsByPosition, Set<InstanceKey> seen) {
+			Map<String, Set<InstanceKey>> constantsByPosition, Set<List<Object>> seen) {
 		if (isPrimitiveConstant(instanceKey, this.getIgnoreBooleans())) {
 			constantsByPosition.computeIfAbsent(position, k -> new HashSet<>()).add(instanceKey);
 			return;
 		}
 
 		if (!(instanceKey instanceof AllocationSiteInNode || instanceKey instanceof ScopeMappingInstanceKey
-				|| instanceKey instanceof ConcreteTypeKey) || !seen.add(instanceKey))
+				|| instanceKey instanceof ConcreteTypeKey) || !seen.add(List.of(instanceKey, position)))
 			return;
 
 		InstanceKey container = instanceKey instanceof ConcreteTypeKey ? instanceKey : getAllocationSiteInNode(instanceKey);
@@ -6246,10 +6248,15 @@ public class Function {
 			return;
 
 		for (IField field : type.getAllInstanceFields()) {
+			String index = field.getName().toString();
+
+			if (!index.chars().allMatch(Character::isDigit) || index.isEmpty())
+				continue;
+
 			PointerKey fieldKey = pointerAnalysis.getHeapModel().getPointerKeyForInstanceField(container, field);
 
 			for (InstanceKey element : pointerAnalysis.getPointsToSet(fieldKey))
-				this.collectPrimitiveConstants(element, position + "/" + field.getName(), pointerAnalysis, constantsByPosition, seen);
+				this.collectPrimitiveConstants(element, position + "/" + index, pointerAnalysis, constantsByPosition, seen);
 		}
 	}
 
