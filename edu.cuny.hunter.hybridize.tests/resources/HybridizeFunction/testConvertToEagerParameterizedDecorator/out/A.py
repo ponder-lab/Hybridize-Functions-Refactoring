@@ -10,3 +10,4 @@ def add(t):
 arg = (tf.ones([2, 2]), 1)  #  [[2., 2.], [2., 2.]]
 assert type(arg) == tuple
 result = add(arg)
+result = add((tf.ones([2, 2]), 2))  # A second constant retraces.

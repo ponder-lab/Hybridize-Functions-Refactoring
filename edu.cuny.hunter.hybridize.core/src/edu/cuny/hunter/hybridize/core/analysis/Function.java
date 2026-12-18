@@ -1657,6 +1657,15 @@ public class Function {
 	private Boolean hasPrimitiveParameter;
 
 	/**
+	 * True iff one of the parameters that make {@link #hasPrimitiveParameter} true is established to vary: its points-to sets in its
+	 * calling contexts together hold at least two distinct primitive constants in the same position, the parameter itself or an element of
+	 * a list or a tuple it receives. A Python scalar of unknown value, the engine's one key per scalar type, establishes nothing. Only this
+	 * fact lets {@link PreconditionSuccess#P3} remove a developer's decorator; a primitive that merely may vary still refuses a conversion
+	 * ({@link PreconditionFailure#HAS_PRIMITIVE_PARAMETERS}).
+	 */
+	private Boolean hasEstablishedVaryingPrimitiveParameter;
+
+	/**
 	 * True iff this {@link Function} has at least one parameter that is a tf.Tensor (https://bit.ly/3vYG7iP).
 	 */
 	private Boolean hasTensorParameter;
@@ -2109,8 +2118,8 @@ public class Function {
 							"De-hybridizing a function with Python side-effects may alter semantics.");
 			} else if (this.getHasTensorParameter() != null) { // it has a tensor parameter.
 				this.addInfo("This hybrid function likely has a tensor parameter.");
-				// if it has primitive parameters.
-				if (this.getHasPrimitiveParameter() != null && this.getHasPrimitiveParameter()) {
+				// A primitive parameter removes the developer's decorator only when it is established to vary.
+				if (TRUE.equals(this.getHasPrimitiveParameter()) && TRUE.equals(this.getHasEstablishedVaryingPrimitiveParameter())) {
 					this.addInfo("This hybrid function likely has a primitive parameter.");
 					// if it does not have side-effects.
 					if (this.getHasPythonSideEffects() != null && !this.getHasPythonSideEffects()) {
@@ -2118,7 +2127,19 @@ public class Function {
 						this.convertToEagerUnlessSignatureSupplied(P3);
 					} else if (this.getHasPythonSideEffects() != null) // it has side-effects.
 						this.addFailure(HAS_PYTHON_SIDE_EFFECTS, "De-hybridizing a function with Python side-effects may alter semantics.");
-				} else if (this.getHasPrimitiveParameter() != null) { // no primitive parameters.
+				} else if (TRUE.equals(this.getHasPrimitiveParameter())) {
+					// A primitive that may vary but isn't established to, such as one int of unknown value, keeps the developer's
+					// decorator: removing it is a change the analysis can't justify. Nor is the function reconfigured, since a signature
+					// would turn the primitive into a tensor.
+					this.addInfo(
+							"This hybrid function has a primitive parameter that may vary, but no two distinct values of it are known.");
+
+					if (this.getHybridizationParameters().hasInputSignatureParam())
+						this.addFailure(PreconditionFailure.HAS_SUPPLIED_INPUT_SIGNATURE, getSuppliedInputSignatureMessage(P3));
+					else
+						this.addFailure(PreconditionFailure.PRIMITIVE_PARAMETER_NOT_ESTABLISHED_TO_VARY,
+								"This hybrid function's primitive parameter isn't known to take two distinct values, so it is kept hybrid.");
+				} else if (this.getHasPrimitiveParameter() != null) { // no primitive parameter.
 					if (this.getHasTensorComputation() != null && !this.getHasTensorComputation() && this.isTensorComputationUnresolved())
 						// Not established as barren: a call the analysis could not resolve may compute tensors, and de-hybridizing a
 						// function that does (and possibly relies on graph mode, such as `optimizer.get_gradients`) breaks it (issue 997).
@@ -5986,6 +6007,17 @@ public class Function {
 	}
 
 	/**
+	 * Returns true iff a primitive parameter of this {@link Function} is established to vary between calls: across its calling contexts,
+	 * its points-to sets hold at least two distinct primitive constants in the same position.
+	 *
+	 * @return True iff a parameter counted by {@link #getHasPrimitiveParameter()} is bound to two or more distinct primitive constants in
+	 *         one position, false if none is, and null if primitive parameters weren't inferred.
+	 */
+	public Boolean getHasEstablishedVaryingPrimitiveParameter() {
+		return this.hasEstablishedVaryingPrimitiveParameter;
+	}
+
+	/**
 	 * True iff this {@link Function} likely has a tf.Tensor parameter. Since Python is dynamic, we may not be 100% sure.
 	 *
 	 * @return True iff this {@link Function} likely has a tf.Tensor parameter.
@@ -6141,8 +6173,13 @@ public class Function {
 								&& this.isArgumentAlignedAtEveryCallSite(paramInx, nodes, callGraph))) {
 					LOG.info(this + " likely has a primitive parameter.");
 					this.hasPrimitiveParameter = TRUE;
-					subMonitor.done();
-					return;
+
+					if (this.bindsDistinctPrimitiveConstants(paramInx, nodes, pointerAnalysis)) {
+						LOG.info(this + " has a primitive parameter established to vary.");
+						this.hasEstablishedVaryingPrimitiveParameter = TRUE;
+						subMonitor.done();
+						return;
+					}
 				}
 
 				subMonitor.worked(1);
@@ -6151,9 +6188,92 @@ public class Function {
 			subMonitor.worked(1);
 		}
 
-		LOG.info(this + " likely does not have a primitive parameter.");
-		this.hasPrimitiveParameter = FALSE;
+		this.hasEstablishedVaryingPrimitiveParameter = FALSE;
+
+		if (!TRUE.equals(this.hasPrimitiveParameter)) {
+			LOG.info(this + " likely does not have a primitive parameter.");
+			this.hasPrimitiveParameter = FALSE;
+		}
+
 		subMonitor.done();
+	}
+
+	/**
+	 * Returns true iff the parameter at the given IR parameter index may take at least two distinct primitive constants in the same
+	 * position, its points-to sets in the given calling contexts together holding both, so that its value is established to vary. A
+	 * position is the parameter itself or an element of a list or a tuple it receives, which {@code tf.function} keys by its contents, so
+	 * {@code (t, 1)} and {@code (t, 2)} vary while one {@code (1, 2)} doesn't. A Python scalar of unknown value, the engine's one key per
+	 * scalar type (wala/ML#1148), is not a known value and establishes nothing.
+	 *
+	 * @param irParamIndex The IR parameter index examined by {@link #inferPrimitiveParameters}.
+	 * @param nodes The {@link CGNode}s representing this {@link Function}, one per calling context.
+	 * @param pointerAnalysis The {@link PointerAnalysis} for the given nodes.
+	 * @return True iff some position of the parameter holds two or more distinct primitive constants.
+	 */
+	private boolean bindsDistinctPrimitiveConstants(int irParamIndex, Set<CGNode> nodes, PointerAnalysis<InstanceKey> pointerAnalysis) {
+		Map<String, Set<InstanceKey>> constantsByPosition = new HashMap<>();
+		Set<List<Object>> seen = new HashSet<>();
+
+		for (CGNode node : nodes) {
+			IR ir = node.getIR();
+
+			if (irParamIndex >= ir.getNumberOfParameters())
+				continue;
+
+			PointerKey pointerKey = pointerAnalysis.getHeapModel().getPointerKeyForLocal(node, ir.getParameter(irParamIndex));
+
+			for (InstanceKey instanceKey : pointerAnalysis.getPointsToSet(pointerKey))
+				this.collectPrimitiveConstants(instanceKey, "", pointerAnalysis, constantsByPosition, seen, new HashSet<>());
+		}
+
+		return constantsByPosition.values().stream().anyMatch(constants -> constants.size() > 1);
+	}
+
+	/**
+	 * Adds the primitive constants the given {@link InstanceKey} takes on to the given map, under the position each occupies: the given
+	 * position for a constant, and a position extended by the index for an element of a list or a tuple. Only a numbered field is a
+	 * position. A field the engine records elements under when their position is unknown, such as the contents of {@code append}, holds the
+	 * elements of one value, not values of one position, so it establishes nothing; neither do a dict's elements. Other objects are keyed
+	 * by their identity, as {@link #containsPrimitive} treats them, so their fields aren't examined.
+	 *
+	 * @param instanceKey The {@link InstanceKey} in question.
+	 * @param position The position of the given {@link InstanceKey} within the parameter's value.
+	 * @param pointerAnalysis The {@link PointerAnalysis} corresponding to the given {@link InstanceKey}.
+	 * @param constantsByPosition The primitive constants found so far, by position.
+	 * @param seen The containers already examined, each with the position it was examined at.
+	 * @param path The containers enclosing the given {@link InstanceKey}, so that a container holding itself, directly or through other
+	 *        containers, is examined once along any path.
+	 */
+	private void collectPrimitiveConstants(InstanceKey instanceKey, String position, PointerAnalysis<InstanceKey> pointerAnalysis,
+			Map<String, Set<InstanceKey>> constantsByPosition, Set<List<Object>> seen, Set<InstanceKey> path) {
+		if (isPrimitiveConstant(instanceKey, this.getIgnoreBooleans())) {
+			constantsByPosition.computeIfAbsent(position, k -> new HashSet<>()).add(instanceKey);
+			return;
+		}
+
+		if (!(instanceKey instanceof AllocationSiteInNode || instanceKey instanceof ScopeMappingInstanceKey
+				|| instanceKey instanceof ConcreteTypeKey) || !seen.add(List.of(instanceKey, position)))
+			return;
+
+		InstanceKey container = instanceKey instanceof ConcreteTypeKey ? instanceKey : getAllocationSiteInNode(instanceKey);
+		IClass type = container.concreteType();
+
+		if (!isKeyedByContents(type) || !path.add(container))
+			return;
+
+		for (IField field : type.getAllInstanceFields()) {
+			String index = field.getName().toString();
+
+			if (!index.chars().allMatch(Character::isDigit) || index.isEmpty())
+				continue;
+
+			PointerKey fieldKey = pointerAnalysis.getHeapModel().getPointerKeyForInstanceField(container, field);
+
+			for (InstanceKey element : pointerAnalysis.getPointsToSet(fieldKey))
+				this.collectPrimitiveConstants(element, position + "/" + index, pointerAnalysis, constantsByPosition, seen, path);
+		}
+
+		path.remove(container);
 	}
 
 	/**
