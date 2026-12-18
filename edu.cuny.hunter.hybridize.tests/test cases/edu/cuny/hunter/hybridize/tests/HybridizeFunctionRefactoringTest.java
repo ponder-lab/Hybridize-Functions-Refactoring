@@ -13395,7 +13395,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	public void testUnestablishedPrimitiveKeepsHybrid() throws Exception {
 		Set<Function> functions = this.getFunctions();
 
-		for (String name : List.of("hybrid_step", "relayed_step")) {
+		for (String name : List.of("hybrid_step", "relayed_step", "paired_step")) {
 			Function function = findFunction(functions, name);
 			assertEquals(name, TRUE, function.getHasPrimitiveParameter());
 			assertKeptForUnestablishedPrimitive(function);
@@ -20448,7 +20448,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 	/**
 	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1352: a hybrid method exported as a SavedModel signature,
-	 * called with a tensor at one call and a Python int at another, gets no scalar specification, since its parameter is tensor-typed and
+	 * called with a tensor at one call and Python ints at others, gets no scalar specification, since its parameter is tensor-typed and
 	 * only a function with no tensor parameter is admitted. It is kept hybrid with {@link PreconditionFailure#IS_SAVED_MODEL_SIGNATURE},
 	 * and inference is not attempted.
 	 */

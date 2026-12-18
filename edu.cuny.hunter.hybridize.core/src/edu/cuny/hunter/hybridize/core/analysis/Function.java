@@ -1658,9 +1658,9 @@ public class Function {
 
 	/**
 	 * True iff one of the parameters that make {@link #hasPrimitiveParameter} true is established to vary: across its calling contexts, its
-	 * points-to sets hold at least two distinct primitive constants. A Python scalar of unknown value, the engine's one key per scalar
-	 * type, establishes nothing, nor does a constant inside a list, a tuple or a dict. Only this fact lets {@link PreconditionSuccess#P3}
-	 * remove a developer's decorator; a primitive that merely may vary still refuses a conversion
+	 * points-to sets hold at least two distinct primitive constants in the same position, the parameter itself or an element of a list, a
+	 * tuple or a dict it receives. A Python scalar of unknown value, the engine's one key per scalar type, establishes nothing. Only this
+	 * fact lets {@link PreconditionSuccess#P3} remove a developer's decorator; a primitive that merely may vary still refuses a conversion
 	 * ({@link PreconditionFailure#HAS_PRIMITIVE_PARAMETERS}).
 	 */
 	private Boolean hasEstablishedVaryingPrimitiveParameter;
@@ -6006,10 +6006,10 @@ public class Function {
 
 	/**
 	 * Returns true iff a primitive parameter of this {@link Function} is established to vary between calls: across its calling contexts,
-	 * its points-to sets hold at least two distinct primitive constants.
+	 * its points-to sets hold at least two distinct primitive constants in the same position.
 	 *
-	 * @return True iff a parameter counted by {@link #getHasPrimitiveParameter()} is bound to two or more distinct primitive constants,
-	 *         false if none is, and null if primitive parameters weren't inferred.
+	 * @return True iff a parameter counted by {@link #getHasPrimitiveParameter()} is bound to two or more distinct primitive constants in
+	 *         one position, false if none is, and null if primitive parameters weren't inferred.
 	 */
 	public Boolean getHasEstablishedVaryingPrimitiveParameter() {
 		return this.hasEstablishedVaryingPrimitiveParameter;
@@ -6187,17 +6187,20 @@ public class Function {
 	}
 
 	/**
-	 * Returns true iff the parameter at the given IR parameter index is bound to at least two distinct primitive constants across the given
-	 * calling contexts, so that its value is established to vary between calls. A Python scalar of unknown value, the engine's one key per
-	 * scalar type (wala/ML#1148), is not a known value and establishes nothing, nor does a constant inside a container.
+	 * Returns true iff the parameter at the given IR parameter index is bound to at least two distinct primitive constants in the same
+	 * position across the given calling contexts, so that its value is established to vary between calls. A position is the parameter
+	 * itself or an element of a list, a tuple or a dict it receives, which {@code tf.function} keys by its contents, so {@code (t, 1)} and
+	 * {@code (t, 2)} vary while one {@code (1, 2)} doesn't. A Python scalar of unknown value, the engine's one key per scalar type
+	 * (wala/ML#1148), is not a known value and establishes nothing.
 	 *
 	 * @param irParamIndex The IR parameter index examined by {@link #inferPrimitiveParameters}.
 	 * @param nodes The {@link CGNode}s representing this {@link Function}, one per calling context.
 	 * @param pointerAnalysis The {@link PointerAnalysis} for the given nodes.
-	 * @return True iff the parameter's points-to sets, together, hold two or more distinct primitive constants.
+	 * @return True iff some position of the parameter holds two or more distinct primitive constants.
 	 */
 	private boolean bindsDistinctPrimitiveConstants(int irParamIndex, Set<CGNode> nodes, PointerAnalysis<InstanceKey> pointerAnalysis) {
-		Set<InstanceKey> constants = new HashSet<>();
+		Map<String, Set<InstanceKey>> constantsByPosition = new HashMap<>();
+		Set<InstanceKey> seen = new HashSet<>();
 
 		for (CGNode node : nodes) {
 			IR ir = node.getIR();
@@ -6208,11 +6211,46 @@ public class Function {
 			PointerKey pointerKey = pointerAnalysis.getHeapModel().getPointerKeyForLocal(node, ir.getParameter(irParamIndex));
 
 			for (InstanceKey instanceKey : pointerAnalysis.getPointsToSet(pointerKey))
-				if (isPrimitiveConstant(instanceKey, this.getIgnoreBooleans()))
-					constants.add(instanceKey);
+				this.collectPrimitiveConstants(instanceKey, "", pointerAnalysis, constantsByPosition, seen);
 		}
 
-		return constants.size() > 1;
+		return constantsByPosition.values().stream().anyMatch(constants -> constants.size() > 1);
+	}
+
+	/**
+	 * Adds the primitive constants the given {@link InstanceKey} takes on to the given map, under the position each occupies: the given
+	 * position for a constant, and a position extended by the field's name for an element of a list, a tuple or a dict. Other objects are
+	 * keyed by their identity, as {@link #containsPrimitive} treats them, so their fields aren't examined.
+	 *
+	 * @param instanceKey The {@link InstanceKey} in question.
+	 * @param position The position of the given {@link InstanceKey} within the parameter's value.
+	 * @param pointerAnalysis The {@link PointerAnalysis} corresponding to the given {@link InstanceKey}.
+	 * @param constantsByPosition The primitive constants found so far, by position.
+	 * @param seen The containers already examined.
+	 */
+	private void collectPrimitiveConstants(InstanceKey instanceKey, String position, PointerAnalysis<InstanceKey> pointerAnalysis,
+			Map<String, Set<InstanceKey>> constantsByPosition, Set<InstanceKey> seen) {
+		if (isPrimitiveConstant(instanceKey, this.getIgnoreBooleans())) {
+			constantsByPosition.computeIfAbsent(position, k -> new HashSet<>()).add(instanceKey);
+			return;
+		}
+
+		if (!(instanceKey instanceof AllocationSiteInNode || instanceKey instanceof ScopeMappingInstanceKey
+				|| instanceKey instanceof ConcreteTypeKey) || !seen.add(instanceKey))
+			return;
+
+		InstanceKey container = instanceKey instanceof ConcreteTypeKey ? instanceKey : getAllocationSiteInNode(instanceKey);
+		IClass type = container.concreteType();
+
+		if (!isKeyedByContents(type))
+			return;
+
+		for (IField field : type.getAllInstanceFields()) {
+			PointerKey fieldKey = pointerAnalysis.getHeapModel().getPointerKeyForInstanceField(container, field);
+
+			for (InstanceKey element : pointerAnalysis.getPointsToSet(fieldKey))
+				this.collectPrimitiveConstants(element, position + "/" + field.getName(), pointerAnalysis, constantsByPosition, seen);
+		}
 	}
 
 	/**
