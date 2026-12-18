@@ -13395,7 +13395,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	public void testUnestablishedPrimitiveKeepsHybrid() throws Exception {
 		Set<Function> functions = this.getFunctions();
 
-		for (String name : List.of("hybrid_step", "relayed_step", "paired_step", "appended_step")) {
+		for (String name : List.of("hybrid_step", "relayed_step", "paired_step", "appended_step", "cyclic_step")) {
 			Function function = findFunction(functions, name);
 			assertEquals(name, TRUE, function.getHasPrimitiveParameter());
 			assertKeptForUnestablishedPrimitive(function);

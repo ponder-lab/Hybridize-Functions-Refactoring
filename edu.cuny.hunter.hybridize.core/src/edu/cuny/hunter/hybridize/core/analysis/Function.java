@@ -6211,7 +6211,7 @@ public class Function {
 			PointerKey pointerKey = pointerAnalysis.getHeapModel().getPointerKeyForLocal(node, ir.getParameter(irParamIndex));
 
 			for (InstanceKey instanceKey : pointerAnalysis.getPointsToSet(pointerKey))
-				this.collectPrimitiveConstants(instanceKey, "", pointerAnalysis, constantsByPosition, seen);
+				this.collectPrimitiveConstants(instanceKey, "", pointerAnalysis, constantsByPosition, seen, new HashSet<>());
 		}
 
 		return constantsByPosition.values().stream().anyMatch(constants -> constants.size() > 1);
@@ -6229,9 +6229,11 @@ public class Function {
 	 * @param pointerAnalysis The {@link PointerAnalysis} corresponding to the given {@link InstanceKey}.
 	 * @param constantsByPosition The primitive constants found so far, by position.
 	 * @param seen The containers already examined, each with the position it was examined at.
+	 * @param path The containers enclosing the given {@link InstanceKey}, so that a container holding itself, directly or through other
+	 *        containers, is examined once along any path.
 	 */
 	private void collectPrimitiveConstants(InstanceKey instanceKey, String position, PointerAnalysis<InstanceKey> pointerAnalysis,
-			Map<String, Set<InstanceKey>> constantsByPosition, Set<List<Object>> seen) {
+			Map<String, Set<InstanceKey>> constantsByPosition, Set<List<Object>> seen, Set<InstanceKey> path) {
 		if (isPrimitiveConstant(instanceKey, this.getIgnoreBooleans())) {
 			constantsByPosition.computeIfAbsent(position, k -> new HashSet<>()).add(instanceKey);
 			return;
@@ -6244,7 +6246,7 @@ public class Function {
 		InstanceKey container = instanceKey instanceof ConcreteTypeKey ? instanceKey : getAllocationSiteInNode(instanceKey);
 		IClass type = container.concreteType();
 
-		if (!isKeyedByContents(type))
+		if (!isKeyedByContents(type) || !path.add(container))
 			return;
 
 		for (IField field : type.getAllInstanceFields()) {
@@ -6256,8 +6258,10 @@ public class Function {
 			PointerKey fieldKey = pointerAnalysis.getHeapModel().getPointerKeyForInstanceField(container, field);
 
 			for (InstanceKey element : pointerAnalysis.getPointsToSet(fieldKey))
-				this.collectPrimitiveConstants(element, position + "/" + index, pointerAnalysis, constantsByPosition, seen);
+				this.collectPrimitiveConstants(element, position + "/" + index, pointerAnalysis, constantsByPosition, seen, path);
 		}
+
+		path.remove(container);
 	}
 
 	/**
