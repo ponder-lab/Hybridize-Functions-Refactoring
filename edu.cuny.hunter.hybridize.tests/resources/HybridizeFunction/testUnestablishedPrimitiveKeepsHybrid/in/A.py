@@ -1,0 +1,33 @@
+# Reduced from Unsupervised-ASR's `train_G_supervised` (`main_EODM.py`), whose `dim_output` is `len(args.token2idx)`: an `int` of
+# unknown value, the same at every call. The analysis can't show that such a primitive varies, so removing the developer's decorator
+# isn't justified, and the hybrid `hybrid_step` keeps it. Converting a function on a primitive that may vary is still declined, so the
+# eager `eager_step` isn't converted. `relayed_step` receives one known constant and one unknown value, still not two known values.
+import tensorflow as tf
+
+vocab = {"a": 0, "b": 1, "c": 2}
+dim_output = len(vocab)
+
+
+@tf.function
+def hybrid_step(x, dim_output):
+    return tf.one_hot(x, dim_output)
+
+
+def eager_step(x, dim_output):
+    return tf.one_hot(x, dim_output)
+
+
+@tf.function
+def relayed_step(x, depth):
+    return tf.one_hot(x, depth)
+
+
+for _ in range(3):
+    hybrid_step(tf.constant([0, 1]), dim_output)
+    eager_step(tf.constant([0, 1]), dim_output)
+
+relayed_step(tf.constant([0, 1]), 3)
+relayed_step(tf.constant([0, 1]), dim_output)
+
+print(hybrid_step.experimental_get_tracing_count())  # 1
+print(relayed_step.experimental_get_tracing_count())  # 1
