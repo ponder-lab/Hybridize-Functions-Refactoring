@@ -7724,6 +7724,54 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * A decorated instance method keeps one trace cache per instance, so a primitive each instance always passes the same value for doesn't
+	 * retrace, whatever other instances pass (#1394). {@code Scaler.scale} and the Keras layer {@code Top.call} are called on two
+	 * instances, each with its own constant, and convert. {@code Shared.scale} is called on one instance with two constants, and
+	 * {@code Looped.scale} on instances allocated at one site in a loop, which the analysis can't tell apart, so both have a primitive
+	 * parameter.
+	 * <p>
+	 * The instances of a {@code tf.experimental.ExtensionType} share one cache, so its methods should keep the union across instances. The
+	 * engine records no base for such a class (https://github.com/wala/ML/issues/1524), so {@code Wrapped.scale} is grouped per instance
+	 * today and has no primitive parameter.
+	 */
+	@Test
+	public void testPrimitivePerInstance() throws Exception {
+		Set<Function> functions = this.getFunctions();
+
+		for (String identifier : List.of("Scaler.scale", "Top.call")) {
+			Function function = findFunction(functions, identifier);
+			assertEquals("`" + identifier + "` receives one constant per instance.", FALSE, function.getHasPrimitiveParameter());
+			assertEquals(P1, function.getPassingPrecondition());
+			assertEquals(Collections.singleton(Transformation.CONVERT_TO_HYBRID), function.getTransformations());
+		}
+
+		for (String identifier : List.of("Shared.scale", "Looped.scale")) {
+			Function function = findFunction(functions, identifier);
+			assertEquals("`" + identifier + "` receives two constants in one trace cache.", TRUE, function.getHasPrimitiveParameter());
+			assertNotNull(function.getEntryMatchingFailure(HAS_PRIMITIVE_PARAMETERS));
+			assertTrue(function.getTransformations().isEmpty());
+		}
+
+		// TODO: Expect a primitive parameter once the engine records the base (https://github.com/wala/ML/issues/1524).
+		Function wrapped = findFunction(functions, "Wrapped.scale");
+		assertEquals("`Wrapped.scale` is grouped per instance today.", FALSE, wrapped.getHasPrimitiveParameter());
+		assertNull(wrapped.getEntryMatchingFailure(HAS_PRIMITIVE_PARAMETERS));
+	}
+
+	/**
+	 * {@code Base.m} is called on one {@code Sub} instance directly and through {@code super()}, with a different constant each time. Both
+	 * calls reach the instance's one trace cache, though the analysis gives them two calling contexts with different receivers, so the rate
+	 * varies and {@code Base.m} has a primitive parameter (#1394).
+	 */
+	@Test
+	public void testPrimitivePerInstanceThroughSuper() throws Exception {
+		Function function = findFunction(this.getFunctions(), "Base.m");
+		assertEquals("The instance receives two constants.", TRUE, function.getHasPrimitiveParameter());
+		assertNotNull(function.getEntryMatchingFailure(HAS_PRIMITIVE_PARAMETERS));
+		assertTrue(function.getTransformations().isEmpty());
+	}
+
+	/**
 	 * {@code Layer.add_loss} appends to the layer's losses (https://github.com/wala/ML/issues/1095), so a {@code call} that registers a
 	 * loss writes the layer, an object that outlives the call. {@code Var.call} adds a loss to its own layer, {@code Outer.call} reaches
 	 * that write by calling its inner {@code Var}, and {@code Vae.call} adds one to a subclassed {@code tf.keras.Model}. Each has a Python

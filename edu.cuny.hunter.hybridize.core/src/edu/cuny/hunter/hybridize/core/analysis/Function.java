@@ -6131,6 +6131,9 @@ public class Function {
 		if (nodes.isEmpty())
 			throw new CantInferPrimitiveParametersException("Can't infer primitive parameters of " + this + " without a call graph node.");
 
+		// A decorated instance method keeps one trace cache per instance, so a primitive's values are compared per instance (#1394).
+		Collection<Set<CGNode>> traceCaches = this.groupNodesByTraceCache(nodes, callGraph, pointerAnalysis);
+
 		subMonitor.beginTask("Examining nodes...", nodes.size());
 
 		for (CGNode nodeRepresentingThisFunction : nodes) {
@@ -6169,12 +6172,12 @@ public class Function {
 				}
 
 				if (seenInstance && allInstancesArePrimitive && !this.isDefaultedUnsuppliedPrimitive(paramInx)
-						&& !(isInvariantPrimitive(paramInx, nodes, pointerAnalysis)
+						&& !(isInvariantPrimitive(paramInx, traceCaches, pointerAnalysis)
 								&& this.isArgumentAlignedAtEveryCallSite(paramInx, nodes, callGraph))) {
 					LOG.info(this + " likely has a primitive parameter.");
 					this.hasPrimitiveParameter = TRUE;
 
-					if (this.bindsDistinctPrimitiveConstants(paramInx, nodes, pointerAnalysis)) {
+					if (this.bindsDistinctPrimitiveConstants(paramInx, traceCaches, pointerAnalysis)) {
 						LOG.info(this + " has a primitive parameter established to vary.");
 						this.hasEstablishedVaryingPrimitiveParameter = TRUE;
 						subMonitor.done();
@@ -6199,34 +6202,145 @@ public class Function {
 	}
 
 	/**
+	 * The last segments of the engine type names of the TensorFlow bases whose subclasses are {@code CompositeTensor}s. A
+	 * {@code tf.function} method of such a class is bound with {@code MethodType}, so every instance shares one trace cache, which keys the
+	 * instance by its type spec rather than its identity. The engine records no base for a class extending
+	 * {@code tf.experimental.ExtensionType} (https://github.com/wala/ML/issues/1524), so such a class isn't recognized yet.
+	 */
+	private static final Set<String> COMPOSITE_TENSOR_BASE_NAMES = Set.of("CompositeTensor", "AutoCompositeTensor", "ExtensionType",
+			"BatchableExtensionType");
+
+	/**
+	 * Groups the given nodes of this {@link Function} by the trace cache their calls reach once it is decorated. TensorFlow keeps one cache
+	 * per instance for a decorated instance method, through {@code Function.__get__}, so a value one instance receives doesn't retrace
+	 * another instance's calls. The instance is the points-to set of {@code self}, the IR's parameter after the function object, which
+	 * holds every instance a body node is invoked on (#1394). A node whose {@code self} may be several instances contributes to each of
+	 * them, and an instance key standing for many runtime instances, such as one allocated in a loop, gathers all their values, so the
+	 * grouping is conservative.
+	 * <p>
+	 * Everything else shares one cache, and so forms one group: a function outside a class body, a {@code staticmethod} or a
+	 * {@code classmethod}, a method of a {@code CompositeTensor} subclass, whose instances share the function's cache, and a method one of
+	 * whose nodes has a {@code self} the analysis does not see.
+	 *
+	 * @param nodes The {@link CGNode}s representing this {@link Function}, one per calling context.
+	 * @param callGraph The call graph, whose class hierarchy holds the engine's classes.
+	 * @param pointerAnalysis The {@link PointerAnalysis} for the given nodes.
+	 * @return The given nodes, grouped by trace cache.
+	 * @throws CoreException If this function's declaring class can't be determined.
+	 */
+	private Collection<Set<CGNode>> groupNodesByTraceCache(Set<CGNode> nodes, CallGraph callGraph,
+			PointerAnalysis<InstanceKey> pointerAnalysis) throws CoreException {
+		List<Set<CGNode>> shared = List.of(nodes);
+
+		if (!this.isMethod() || !(this.getFunctionDefinition().getFunctionDef().parent instanceof ClassDef) || this.isStaticOrClassMethod()
+				|| this.isCompositeTensorMethod(callGraph))
+			return shared;
+
+		Map<InstanceKey, Set<CGNode>> nodesByInstance = new LinkedHashMap<>();
+
+		for (CGNode node : nodes) {
+			IR ir = node.getIR();
+
+			if (ir.getNumberOfParameters() < 2)
+				return shared;
+
+			PointerKey self = pointerAnalysis.getHeapModel().getPointerKeyForLocal(node, ir.getParameter(1));
+			OrdinalSet<InstanceKey> instances = pointerAnalysis.getPointsToSet(self);
+
+			if (instances.isEmpty())
+				return shared;
+
+			for (InstanceKey instance : instances) {
+				if (PythonSSAPropagationCallGraphBuilder.isUnknownValue(instance))
+					return shared;
+
+				nodesByInstance.computeIfAbsent(instance, k -> new LinkedHashSet<>()).add(node);
+			}
+		}
+
+		return nodesByInstance.values();
+	}
+
+	/**
+	 * Returns true iff this function is decorated with {@code staticmethod} or {@code classmethod}, compared by the decorator's spelling.
+	 *
+	 * @return True iff a decorator of this function is spelled {@code staticmethod} or {@code classmethod}.
+	 */
+	private boolean isStaticOrClassMethod() {
+		decoratorsType[] decorators = this.getFunctionDefinition().getFunctionDef().decs;
+
+		if (decorators != null)
+			for (decoratorsType decorator : decorators) {
+				String name = NodeUtils.getRepresentationString(decorator.func);
+
+				if ("staticmethod".equals(name) || "classmethod".equals(name))
+					return true;
+			}
+
+		return false;
+	}
+
+	/**
+	 * Returns true iff this function's enclosing class transitively extends a {@code CompositeTensor} base, one whose engine type name ends
+	 * in a segment of {@link #COMPOSITE_TENSOR_BASE_NAMES}, as {@link #getClassAndBaseNames(IClassHierarchy, TypeName)} walks the bases.
+	 *
+	 * @param callGraph The call graph, whose class hierarchy holds the engine's classes.
+	 * @return True iff the enclosing class extends a {@code CompositeTensor} base.
+	 * @throws CoreException If this function's declaring class can't be determined.
+	 */
+	private boolean isCompositeTensorMethod(CallGraph callGraph) throws CoreException {
+		String functionTypeName = this.getDeclaringClass().getName().toString();
+		TypeName classTypeName = TypeName.string2TypeName(functionTypeName.substring(0, functionTypeName.lastIndexOf('/')));
+
+		for (TypeName name : getClassAndBaseNames(callGraph.getClassHierarchy(), classTypeName)) {
+			String string = name.toString();
+
+			if (COMPOSITE_TENSOR_BASE_NAMES.contains(string.substring(string.lastIndexOf('/') + 1)))
+				return true;
+		}
+
+		return false;
+	}
+
+	/**
 	 * Returns true iff the parameter at the given IR parameter index may take at least two distinct primitive constants in the same
 	 * position, its points-to sets in the given calling contexts together holding both, so that its value is established to vary. A
 	 * position is the parameter itself or an element of a list or a tuple it receives, which {@code tf.function} keys by its contents, so
 	 * {@code (t, 1)} and {@code (t, 2)} vary while one {@code (1, 2)} doesn't. A Python scalar of unknown value, the engine's one key per
 	 * scalar type (wala/ML#1148), is not a known value and establishes nothing.
+	 * <p>
+	 * The constants are compared within one trace cache at a time, since a value one cache sees doesn't retrace another, as
+	 * {@link #groupNodesByTraceCache} groups the nodes.
 	 *
 	 * @param irParamIndex The IR parameter index examined by {@link #inferPrimitiveParameters}.
-	 * @param nodes The {@link CGNode}s representing this {@link Function}, one per calling context.
+	 * @param traceCaches The {@link CGNode}s representing this {@link Function}, one per calling context, grouped by the trace cache their
+	 *        calls reach.
 	 * @param pointerAnalysis The {@link PointerAnalysis} for the given nodes.
-	 * @return True iff some position of the parameter holds two or more distinct primitive constants.
+	 * @return True iff, for some trace cache, some position of the parameter holds two or more distinct primitive constants.
 	 */
-	private boolean bindsDistinctPrimitiveConstants(int irParamIndex, Set<CGNode> nodes, PointerAnalysis<InstanceKey> pointerAnalysis) {
-		Map<String, Set<InstanceKey>> constantsByPosition = new HashMap<>();
-		Set<List<Object>> seen = new HashSet<>();
+	private boolean bindsDistinctPrimitiveConstants(int irParamIndex, Collection<Set<CGNode>> traceCaches,
+			PointerAnalysis<InstanceKey> pointerAnalysis) {
+		for (Set<CGNode> nodes : traceCaches) {
+			Map<String, Set<InstanceKey>> constantsByPosition = new HashMap<>();
+			Set<List<Object>> seen = new HashSet<>();
 
-		for (CGNode node : nodes) {
-			IR ir = node.getIR();
+			for (CGNode node : nodes) {
+				IR ir = node.getIR();
 
-			if (irParamIndex >= ir.getNumberOfParameters())
-				continue;
+				if (irParamIndex >= ir.getNumberOfParameters())
+					continue;
 
-			PointerKey pointerKey = pointerAnalysis.getHeapModel().getPointerKeyForLocal(node, ir.getParameter(irParamIndex));
+				PointerKey pointerKey = pointerAnalysis.getHeapModel().getPointerKeyForLocal(node, ir.getParameter(irParamIndex));
 
-			for (InstanceKey instanceKey : pointerAnalysis.getPointsToSet(pointerKey))
-				this.collectPrimitiveConstants(instanceKey, "", pointerAnalysis, constantsByPosition, seen, new HashSet<>());
+				for (InstanceKey instanceKey : pointerAnalysis.getPointsToSet(pointerKey))
+					this.collectPrimitiveConstants(instanceKey, "", pointerAnalysis, constantsByPosition, seen, new HashSet<>());
+			}
+
+			if (constantsByPosition.values().stream().anyMatch(constants -> constants.size() > 1))
+				return true;
 		}
 
-		return constantsByPosition.values().stream().anyMatch(constants -> constants.size() > 1);
+		return false;
 	}
 
 	/**
@@ -6283,9 +6397,27 @@ public class Function {
 	 * (#1025, #1109). A computed Python scalar points to the engine's key for its type (wala/ML#1148, wala/ML#1149), not to a constant, so
 	 * a value that changes between calls, such as a loop counter, isn't exempt. A context in which the parameter points to nothing isn't
 	 * exempt either, since its value there is unknown.
+	 * <p>
+	 * The constant need only be the same within one trace cache, as {@link #groupNodesByTraceCache} groups the nodes: an instance method
+	 * keeps a cache per instance, so instances that each always pass their own constant don't retrace (#1394).
 	 *
 	 * @param irParamIndex The IR parameter index examined by {@link #inferPrimitiveParameters}.
-	 * @param nodes The {@link CGNode}s representing this {@link Function}, one per calling context.
+	 * @param traceCaches The {@link CGNode}s representing this {@link Function}, one per calling context, grouped by the trace cache their
+	 *        calls reach.
+	 * @param pointerAnalysis The {@link PointerAnalysis} for the given nodes.
+	 * @return True iff, in each trace cache, the parameter points to the same single {@link ConstantKey} in every one of its nodes.
+	 */
+	private static boolean isInvariantPrimitive(int irParamIndex, Collection<Set<CGNode>> traceCaches,
+			PointerAnalysis<InstanceKey> pointerAnalysis) {
+		return traceCaches.stream().allMatch(nodes -> isInvariantPrimitive(irParamIndex, nodes, pointerAnalysis));
+	}
+
+	/**
+	 * Returns true iff the parameter at the given IR parameter index points to exactly one {@link ConstantKey} in every one of the given
+	 * nodes, the same one in each.
+	 *
+	 * @param irParamIndex The IR parameter index examined by {@link #inferPrimitiveParameters}.
+	 * @param nodes The {@link CGNode}s of one trace cache.
 	 * @param pointerAnalysis The {@link PointerAnalysis} for the given nodes.
 	 * @return True iff the parameter points to the same single {@link ConstantKey} in every one of the given nodes.
 	 */
