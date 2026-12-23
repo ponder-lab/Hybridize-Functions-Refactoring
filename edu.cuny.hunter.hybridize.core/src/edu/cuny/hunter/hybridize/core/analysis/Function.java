@@ -3322,7 +3322,8 @@ public class Function {
 	 * ({@link PythonScalarDTypes#ofValue}), joined over this function's nodes by {@link #joinScalarDTypes}, are numbers is convertible, as
 	 * {@link #isPythonNumber(ScalarDType)} reads them. Otherwise, it is convertible when, in every node, its points-to set is nonempty, and
 	 * the values in all of them are of one kind, so that one {@code TensorSpec} fits them: all {@code str} constants, or all lists
-	 * convertible to a tensor ({@link #listShape}) of one shape. A node whose IR can't be read leaves the parameter not convertible.
+	 * convertible to a tensor ({@link #listShape}) of one rank, whose lengths may differ, since a dimension of unknown size fits them. A
+	 * node whose IR can't be read leaves the parameter not convertible.
 	 *
 	 * @param callGraph The call graph.
 	 * @param builder The builder, whose pointer analysis is complete.
@@ -3350,7 +3351,7 @@ public class Function {
 			List<ScalarDType> readings = new ArrayList<>();
 			boolean convertibleValues = !nodes.isEmpty();
 			boolean strings = false;
-			Set<List<Set<Object>>> shapes = new HashSet<>();
+			Set<Integer> ranks = new HashSet<>();
 
 			for (CGNode node : nodes) {
 				IR ir = node.getIR();
@@ -3378,12 +3379,12 @@ public class Function {
 						if (shape == null)
 							convertibleValues = false;
 						else
-							shapes.add(shape);
+							ranks.add(shape.size());
 					}
 			}
 
-			// One kind of value, so that one `TensorSpec` fits them all: strings, or lists of one shape.
-			convertibleValues &= strings != !shapes.isEmpty() && shapes.size() <= 1;
+			// One kind of value, so that one `TensorSpec` fits them all: strings, or lists of one rank, whose lengths may differ.
+			convertibleValues &= strings != !ranks.isEmpty() && ranks.size() <= 1;
 
 			boolean convertible = isPythonNumber(joinScalarDTypes(readings)) || convertibleValues;
 

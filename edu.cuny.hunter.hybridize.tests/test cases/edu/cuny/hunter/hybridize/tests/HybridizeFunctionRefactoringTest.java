@@ -15273,6 +15273,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * <li>{@code texts}'s receives a {@code str}.</li>
 	 * <li>{@code number_lists}'s receives a list of numbers, {@code nested_number_lists}'s a nested one, {@code built_lists}'s one filled
 	 * by {@code append}, and {@code concatenated_lists}'s a concatenation, whose elements the lists' object catalogs hold.</li>
+	 * <li>{@code same_rank_lists}'s receives lists of two lengths, which one {@code TensorSpec} with a dimension of unknown size fits.</li>
 	 * </ul>
 	 * These are not candidates:
 	 * <ul>
@@ -15280,8 +15281,10 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * <li>{@code appended_lists}, whose list holds an appended {@code str} beside a number.</li>
 	 * <li>{@code ragged_lists}, whose nested lists differ in length.</li>
 	 * <li>{@code text_or_lists}, whose parameter receives a {@code str} at one call and a list at another, and
-	 * {@code differently_shaped_lists}, whose receives lists of two shapes, since no one {@code TensorSpec} fits either.</li>
-	 * <li>{@code index_stored_lists}, whose list has an object stored at a computed index, so its contents are unknown.</li>
+	 * {@code differently_shaped_lists}, whose receives lists of two ranks, since no one {@code TensorSpec} fits either.</li>
+	 * <li>{@code index_stored_lists}, whose list has a number stored at a computed index. The engine records that store's index in the
+	 * list's object catalog as an {@code int} of unknown value, not a constant, so the list's contents are unknown.</li>
+	 * <li>{@code object_stored_lists}, whose list has an object stored at a computed index: the object makes it not convertible.</li>
 	 * <li>{@code extended_lists}, whose list is filled by {@code extend}. TODO: The engine doesn't model {@code extend}, which leaves the
 	 * list's catalog empty, so its contents are unknown (https://github.com/wala/ML/issues/1070).</li>
 	 * <li>{@code keywords}, which declares {@code **kwargs}, and {@code keyword_only}, which declares a keyword-only parameter without a
@@ -15308,7 +15311,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 				"The candidates are the functions left decorated whose required parameters are tensors or receive only values convertible "
 						+ "to tensors, with no `**kwargs` and no keyword-only parameter lacking a default.",
 				Set.of("numbers", "computed_numbers", "texts", "number_lists", "nested_number_lists", "built_lists", "concatenated_lists",
-						"keyword_only_default"),
+						"same_rank_lists", "keyword_only_default"),
 				functions.stream().filter(Function::isSignatureCandidate).map(Function::getIdentifier).collect(toSet()));
 	}
 
