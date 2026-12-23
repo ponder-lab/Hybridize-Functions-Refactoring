@@ -609,6 +609,12 @@ public class HybridizeFunctionRefactoringProcessor extends RefactoringProcessor 
 				if (savedModelSignatureInference)
 					func.computeScalarDTypes(callGraph, builder);
 
+				// Whether each required parameter not classified as a tensor receives only values convertible to tensors, which decides
+				// whether the function is an input-signature candidate (issue 1400). Only a function that is hybrid, or has a tensor
+				// parameter and so may be converted, can be one.
+				if ((TRUE.equals(func.isHybrid()) || TRUE.equals(func.getHasTensorParameter())) && func.hasRequiredNonTensorParameter())
+					func.computeConvertibleParameters(callGraph, builder);
+
 				// Check recursion.
 				try {
 					// NOTE: Whether a hybrid function is recursive is irrelevant; if the function has no tensor parameter, de-hybridizing

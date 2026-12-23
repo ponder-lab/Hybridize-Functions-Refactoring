@@ -119,6 +119,7 @@ import org.python.pydev.parser.visitors.NodeUtils;
 import com.google.common.collect.Sets;
 import com.google.common.collect.Sets.SetView;
 import com.ibm.wala.cast.ipa.callgraph.AstGlobalPointerKey;
+import com.ibm.wala.cast.ipa.callgraph.AstPointerKeyFactory;
 import com.ibm.wala.cast.ipa.callgraph.ScopeMappingInstanceKeys.ScopeMappingInstanceKey;
 import com.ibm.wala.cast.loader.AstMethod;
 import com.ibm.wala.cast.python.ipa.callgraph.PythonSSAPropagationCallGraphBuilder;
@@ -1296,6 +1297,12 @@ public class Function {
 	 * {@link #computeScalarDTypes} for a function exported as a SavedModel signature (issue 1352). Empty until computed.
 	 */
 	private Map<Parameter, ScalarDType> scalarDTypes = Map.of();
+
+	/**
+	 * Whether each required, positional, non-{@code self} parameter not classified as a tensor receives only values TensorFlow converts to
+	 * a tensor under an {@code input_signature}, computed by {@link #computeConvertibleParameters} (issue 1400). Empty until computed.
+	 */
+	private Map<Parameter, Boolean> convertibleParameters = Map.of();
 
 	/**
 	 * Whether this function's enclosing class transitively extends the Keras {@code Layer} or {@code Model} class as the engine models it,
@@ -3307,6 +3314,182 @@ public class Function {
 		}
 
 		return new ScalarDType(dtypes.size() == 1 ? Kind.SCALAR : Kind.MIXED, Set.copyOf(dtypes));
+	}
+
+	/**
+	 * Computes whether each required, positional, non-{@code self} parameter not classified as a tensor receives only values TensorFlow
+	 * converts to a tensor under an {@code input_signature} (issue 1400). A parameter whose engine readings as a Python scalar
+	 * ({@link PythonScalarDTypes#ofValue}), joined over this function's nodes by {@link #joinScalarDTypes}, are numbers is convertible, as
+	 * {@link #isPythonNumber(ScalarDType)} reads them. Otherwise, it is convertible when, in every node, its points-to set is nonempty, and
+	 * the values in all of them are of one kind, so that one {@code TensorSpec} fits them: all {@code str} constants, or all lists
+	 * convertible to a tensor ({@link #listShape}) of one rank, whose lengths may differ, since a dimension of unknown size fits them. A
+	 * node whose IR can't be read leaves the parameter not convertible.
+	 *
+	 * @param callGraph The call graph.
+	 * @param builder The builder, whose pointer analysis is complete.
+	 * @see #isSignatureCandidate()
+	 */
+	public void computeConvertibleParameters(CallGraph callGraph, PythonSSAPropagationCallGraphBuilder builder) {
+		Set<CGNode> nodes;
+
+		try {
+			nodes = this.getNodes(callGraph);
+		} catch (CoreException e) {
+			LOG.warn("Can't determine whether the parameters of " + this + " receive values convertible to tensors.", e);
+			return;
+		}
+
+		PointerAnalysis<InstanceKey> pointerAnalysis = builder.getPointerAnalysis();
+		Map<Parameter, Boolean> ret = new HashMap<>();
+
+		for (Parameter param : this.getParameters()) {
+			if (param.isSelf() || param.isKeywordOnly() || param.hasDefault() || TRUE.equals(param.isTensor()))
+				continue;
+
+			// The first parameter of a node is the function object itself, so declaration index i is parameter i + 1.
+			int position = param.getIndex() + 1;
+			List<ScalarDType> readings = new ArrayList<>();
+			boolean convertibleValues = !nodes.isEmpty();
+			boolean strings = false;
+			Set<Integer> ranks = new HashSet<>();
+
+			for (CGNode node : nodes) {
+				IR ir = node.getIR();
+
+				if (ir == null || position >= ir.getNumberOfParameters()) {
+					readings.add(ScalarDType.UNKNOWN);
+					convertibleValues = false;
+					continue;
+				}
+
+				int value = ir.getParameter(position);
+				readings.add(PythonScalarDTypes.ofValue(builder, node, value));
+
+				OrdinalSet<InstanceKey> pointsToSet = pointerAnalysis
+						.getPointsToSet(pointerAnalysis.getHeapModel().getPointerKeyForLocal(node, value));
+
+				convertibleValues &= !pointsToSet.isEmpty();
+
+				for (InstanceKey instanceKey : pointsToSet)
+					if (isStringConstant(instanceKey))
+						strings = true;
+					else {
+						List<Set<Object>> shape = listShape(instanceKey, pointerAnalysis, new HashSet<>());
+
+						if (shape == null)
+							convertibleValues = false;
+						else
+							ranks.add(shape.size());
+					}
+			}
+
+			// One kind of value, so that one `TensorSpec` fits them all: strings, or lists of one rank, whose lengths may differ.
+			convertibleValues &= strings != !ranks.isEmpty() && ranks.size() <= 1;
+
+			boolean convertible = isPythonNumber(joinScalarDTypes(readings)) || convertibleValues;
+
+			LOG.info("Parameter " + param.getName() + " of " + this + (convertible ? " receives" : " may not receive")
+					+ " only values convertible to tensors.");
+			ret.put(param, convertible);
+		}
+
+		this.convertibleParameters = ret;
+	}
+
+	/**
+	 * The fields of a list's object catalog that hold elements stored other than at a constant index: by {@code append}, by a
+	 * concatenation, a repetition or {@code +=}, and at an index the engine can't read. A list whose catalog names one has no length the
+	 * catalog shows.
+	 */
+	private static final Set<String> LIST_CONTENTS_FIELDS = Set.of(PythonSSAPropagationCallGraphBuilder.LIST_APPEND_CONTENTS_FIELD,
+			PythonSSAPropagationCallGraphBuilder.LIST_OPERATION_CONTENTS_FIELD,
+			PythonSSAPropagationCallGraphBuilder.LIST_UNREAD_INDEX_STORES_FIELD);
+
+	/**
+	 * The shape of the tensor TensorFlow converts the given list to under an {@code input_signature} (issue 1400), as the list's object
+	 * catalog shows it, or {@code null} if the value isn't such a list or its contents are unknown. A list converts when every element its
+	 * catalog holds is a Python number ({@link PythonScalarDTypes#of}), or every element is such a list and all of them have one shape, so
+	 * that the result isn't ragged. Each dimension of the shape is the set of constant indices the catalog names at that depth, or
+	 * {@code null} at the outermost depth when the list also holds elements stored otherwise ({@link #LIST_CONTENTS_FIELDS}), so that its
+	 * length is unknown; a nested list must show its length.
+	 * <p>
+	 * A catalog entry that isn't a constant is a store at a computed index, so the list's contents are unknown. TODO: A list whose catalog
+	 * is empty is unknown too: the engine doesn't model {@code extend}, which leaves the catalog empty
+	 * (https://github.com/wala/ML/issues/1070). For the same reason, a list holding constant-index elements that is then extended is read
+	 * by those elements alone.
+	 *
+	 * @param instanceKey The value.
+	 * @param pointerAnalysis The pointer analysis.
+	 * @param path The lists enclosing the value, so that a list holding itself isn't examined forever.
+	 * @return The shape, one index set per depth, or {@code null} if the value isn't a list convertible to a tensor.
+	 */
+	private static List<Set<Object>> listShape(InstanceKey instanceKey, PointerAnalysis<InstanceKey> pointerAnalysis,
+			Set<InstanceKey> path) {
+		if (!(instanceKey instanceof AllocationSiteInNode || instanceKey instanceof ScopeMappingInstanceKey
+				|| instanceKey instanceof ConcreteTypeKey) || !(pointerAnalysis.getHeapModel() instanceof AstPointerKeyFactory factory))
+			return null;
+
+		InstanceKey list = instanceKey instanceof ConcreteTypeKey ? instanceKey : getAllocationSiteInNode(instanceKey);
+
+		if (!PythonTypes.list.equals(list.concreteType().getReference()) || !path.add(list))
+			return null;
+
+		try {
+			Set<Object> indices = new HashSet<>();
+			boolean knownLength = true;
+			boolean numbers = false;
+			List<Set<Object>> elementShape = null;
+
+			for (InstanceKey entry : pointerAnalysis.getPointsToSet(factory.getPointerKeyForObjectCatalog(list))) {
+				if (!(entry instanceof ConstantKey<?> name))
+					return null;
+
+				if (LIST_CONTENTS_FIELDS.contains(name.getValue()))
+					knownLength = false;
+				else
+					indices.add(name.getValue());
+
+				for (Iterator<PointerKey> it = factory.getPointerKeysForReflectedFieldRead(list, entry); it.hasNext();)
+					for (InstanceKey element : pointerAnalysis.getPointsToSet(it.next()))
+						if (isPythonNumber(PythonScalarDTypes.of(element)))
+							numbers = true;
+						else {
+							List<Set<Object>> shape = element instanceof ConstantKey<?> ? null : listShape(element, pointerAnalysis, path);
+
+							if (shape == null || shape.contains(null) || elementShape != null && !elementShape.equals(shape))
+								return null;
+
+							elementShape = shape;
+						}
+			}
+
+			// Unknown contents, as for an empty catalog, or numbers beside lists, which don't convert together.
+			if (numbers == (elementShape != null))
+				return null;
+
+			List<Set<Object>> ret = new ArrayList<>();
+			ret.add(knownLength ? indices : null);
+
+			if (elementShape != null)
+				ret.addAll(elementShape);
+
+			return ret;
+		} finally {
+			path.remove(list);
+		}
+	}
+
+	/** Returns true iff the given value is a {@code str} constant. */
+	private static boolean isStringConstant(InstanceKey instanceKey) {
+		return instanceKey instanceof ConstantKey<?> constantKey && constantKey.getValue() instanceof String;
+	}
+
+	/**
+	 * Returns true iff the given reading is of a Python {@code int}, {@code float} or {@code bool}: one dtype ({@link Kind#SCALAR}),
+	 * several ({@link Kind#MIXED}), or an {@code int} of unknown value ({@link Kind#INT_OF_UNKNOWN_VALUE}).
+	 */
+	private static boolean isPythonNumber(ScalarDType reading) {
+		return EnumSet.of(Kind.SCALAR, Kind.MIXED, Kind.INT_OF_UNKNOWN_VALUE).contains(reading.kind());
 	}
 
 	/**
@@ -8429,16 +8612,62 @@ public class Function {
 	}
 
 	/**
-	 * Returns true iff this function is left decorated with {@code @tf.function} after the refactoring, and so could carry an
-	 * {@code input_signature}: it is converted to hybrid, or it is already hybrid and stays hybrid, whether it is reconfigured or kept as
-	 * it is because a precondition fails. A function converted to eager and an eager function left eager are not (#1167). A function whose
-	 * hybridity is unknown ({@link #isHybrid()} is {@code null}) is not a candidate either, which is conservative: it is counted only once
-	 * it is known to be decorated.
+	 * Returns true iff this function is a candidate for an {@code input_signature}: one that can carry a signature, whether or not the
+	 * refactoring gives it one (#1400). That holds when all of these do:
+	 * <ol>
+	 * <li>It is left decorated with {@code @tf.function} after the refactoring ({@link #isDecoratedAfterRefactoring()}, #1167).</li>
+	 * <li>Each parameter other than {@code self} and those declaring a default is a tensor or a container of tensors
+	 * ({@link Parameter#isTensor()}), or receives only values TensorFlow converts to tensors: Python {@code int}, {@code float},
+	 * {@code bool} or {@code str} values, or lists of numbers, nested ones included when not ragged
+	 * ({@link #computeConvertibleParameters}).</li>
+	 * <li>It declares no {@code **kwargs} parameter, whatever its callers pass ({@link #hasVariableKeywordParameter()}).</li>
+	 * <li>It declares no keyword-only parameter without a default value, which TensorFlow rejects beside any {@code input_signature}.</li>
+	 * </ol>
+	 * The conditions say what can be refactored; the preconditions still decide what is. As in the evaluator's hybridization candidate
+	 * filter, a fact the analysis leaves unknown counts against the function.
+	 *
+	 * @return True iff this function is an input-signature candidate.
+	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1400">Issue 1400</a>
+	 */
+	public boolean isSignatureCandidate() {
+		if (!this.isDecoratedAfterRefactoring() || this.hasVariableKeywordParameter())
+			return false;
+
+		for (Parameter param : this.getParameters()) {
+			if (param.isSelf() || param.hasDefault())
+				continue;
+
+			if (param.isKeywordOnly())
+				return false;
+
+			if (!TRUE.equals(param.isTensor()) && !TRUE.equals(this.convertibleParameters.get(param)))
+				return false;
+		}
+
+		return true;
+	}
+
+	/**
+	 * Returns true iff this function declares a positional parameter, other than {@code self}, that has no default value and is not
+	 * classified as a tensor, so that whether it is an input-signature candidate depends on what that parameter receives (#1400).
+	 *
+	 * @return True iff some required, positional, non-{@code self} parameter is not known to be a tensor.
+	 */
+	public boolean hasRequiredNonTensorParameter() {
+		return this.getParameters().stream()
+				.anyMatch(p -> !p.isSelf() && !p.isKeywordOnly() && !p.hasDefault() && !TRUE.equals(p.isTensor()));
+	}
+
+	/**
+	 * Returns true iff this function is left decorated with {@code @tf.function} after the refactoring: it is converted to hybrid, or it is
+	 * already hybrid and stays hybrid, whether it is reconfigured or kept as it is because a precondition fails. A function converted to
+	 * eager and an eager function left eager are not (#1167). A function whose hybridity is unknown ({@link #isHybrid()} is {@code null})
+	 * is not either, which is conservative: it is counted only once it is known to be decorated.
 	 *
 	 * @return True iff this function is decorated with {@code @tf.function} after the refactoring.
 	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1167">Issue 1167</a>
 	 */
-	public boolean isSignatureCandidate() {
+	private boolean isDecoratedAfterRefactoring() {
 		if (this.appliesTransformation(CONVERT_TO_HYBRID))
 			return true;
 
