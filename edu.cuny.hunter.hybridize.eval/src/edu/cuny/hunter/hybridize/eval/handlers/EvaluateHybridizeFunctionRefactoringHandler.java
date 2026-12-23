@@ -86,8 +86,10 @@ public class EvaluateHybridizeFunctionRefactoringHandler extends EvaluateRefacto
 	private static final String CANDIDATES_CSV_FILENAME = "candidate_functions.csv";
 
 	/**
-	 * One row per candidate function left decorated with {@code @tf.function} after the refactoring, and so able to carry an
-	 * {@code input_signature} (#1167); see {@link Function#isSignatureCandidate()}.
+	 * One row per candidate function able to carry an {@code input_signature}: left decorated with {@code @tf.function} after the
+	 * refactoring (#1167), with parameters other than {@code self} and defaulted ones that are tensors, tensor-like, or receive only Python
+	 * numbers, strings or lists of numbers, and with no {@code **kwargs} and no keyword-only parameter without a default (#1400); see
+	 * {@link Function#isSignatureCandidate()}.
 	 */
 	private static final String SIGNATURE_CANDIDATES_CSV_FILENAME = "signature_candidates.csv";
 
@@ -444,7 +446,7 @@ public class EvaluateHybridizeFunctionRefactoringHandler extends EvaluateRefacto
 
 					printStatuses(errorPrinter, errorEntries);
 
-					// signature candidate functions: the candidates left decorated with `@tf.function` after the refactoring (#1167).
+					// signature candidate functions: the candidates able to carry an `input_signature` (#1167, #1400).
 					Set<Function> signatureCandidates = candidates.stream().filter(Function::isSignatureCandidate)
 							.collect(Collectors.toSet());
 					resultsRecord.add(signatureCandidates.size()); // number.
@@ -707,9 +709,12 @@ public class EvaluateHybridizeFunctionRefactoringHandler extends EvaluateRefacto
 				count, these are the signatures the refactoring adds or changes. |
 				| `functions.csv` | function considered by the refactoring. |
 				| `candidate_functions.csv` | candidate function: one that is already hybrid or has a tensor-like parameter. |
-				| `signature_candidates.csv` | candidate function left decorated with `@tf.function` after the refactoring, so it could \
-				carry an `input_signature`: one converted to hybrid, or a hybrid one that stays hybrid, whether reconfigured or kept \
-				because a precondition fails. Functions converted to eager and eager functions left eager are excluded. |
+				| `signature_candidates.csv` | candidate function able to carry an `input_signature`, whether or not the refactoring \
+				gives it one. It is left decorated with `@tf.function` after the refactoring: converted to hybrid, or hybrid and \
+				staying hybrid, whether reconfigured or kept because a precondition fails. Its parameters other than `self` and those \
+				with a default are tensors, tensor-like, or receive only values TensorFlow converts to tensors: Python numbers, \
+				strings, or lists of numbers, nested ones included. It declares no `**kwargs` and no keyword-only parameter without \
+				a default. A fact the analysis leaves unknown excludes the function. |
 				| `transformations.csv` | (candidate function, transformation). |
 				| `optimizable.csv` | candidate function passing the preconditions. |
 				| `nonoptimizable.csv` | candidate function failing a precondition. |
