@@ -15265,6 +15265,41 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Pins the input-signature candidate conditions (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1400) on hybrid
+	 * functions. A required non-tensor parameter counts when it receives only values TensorFlow converts to tensors: {@code numbers}'s a
+	 * Python number, {@code texts}'s a {@code str}, {@code number_lists}'s a list of numbers and {@code nested_number_lists}'s a nested
+	 * one, so those are candidates. {@code objects}'s receives an object and {@code mixed_lists}'s a list holding one, so neither is;
+	 * {@code built_lists}'s list is filled by {@code append}, whose elements the list's object catalog doesn't name, so its contents are
+	 * unknown and it isn't either. {@code keywords} declares {@code **kwargs} and {@code keyword_only} a keyword-only parameter without a
+	 * default, so neither is; {@code keyword_only_default}'s keyword-only parameter has a default, so it is. {@code strings} is converted
+	 * to eager, so it is not decorated after the refactoring.
+	 * <p>
+	 * TODO: {@code appended_lists}'s list holds a number literal and an appended {@code str}, which TensorFlow can't convert together, yet
+	 * it is a candidate today: only the literal element is among those the list's object catalog names.
+	 */
+	@Test
+	public void testSignatureCandidateConditions() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Set<Function> functions = this.getFunctions();
+
+		for (Function function : functions)
+			assertTrue("`" + function.getIdentifier() + "` is hybrid.", function.isHybrid());
+
+		for (Function function : functions)
+			if (!function.getIdentifier().equals("strings"))
+				assertFalse("`" + function.getIdentifier() + "` stays hybrid.", function.getTransformations().contains(CONVERT_TO_EAGER));
+
+		assertEquals("`strings` is converted to eager.", Set.of(CONVERT_TO_EAGER), findFunction(functions, "strings").getTransformations());
+
+		assertEquals(
+				"The candidates are the functions left decorated whose required parameters are tensors or receive only values convertible "
+						+ "to tensors, with no `**kwargs` and no keyword-only parameter lacking a default.",
+				Set.of("numbers", "texts", "number_lists", "nested_number_lists", "appended_lists", "keyword_only_default"),
+				functions.stream().filter(Function::isSignatureCandidate).map(Function::getIdentifier).collect(toSet()));
+	}
+
+	/**
 	 * Pins the rank-sensitive sinks of issue https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/809: a body that reads
 	 * its input's static rank surface ({@code shape.as_list()}, {@code len(shape)}, {@code shape.rank}/{@code ndims}) stops working once
 	 * inference pins the parameter to unknown rank ({@code shape=None}), so each {@code wild_*} arm (called at differing ranks, degrading

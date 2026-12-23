@@ -1298,6 +1298,12 @@ public class Function {
 	private Map<Parameter, ScalarDType> scalarDTypes = Map.of();
 
 	/**
+	 * Whether each required, positional, non-{@code self} parameter not classified as a tensor receives only values TensorFlow converts to
+	 * a tensor under an {@code input_signature}, computed by {@link #computeConvertibleParameters} (issue 1400). Empty until computed.
+	 */
+	private Map<Parameter, Boolean> convertibleParameters = Map.of();
+
+	/**
 	 * Whether this function's enclosing class transitively extends the Keras {@code Layer} or {@code Model} class as the engine models it,
 	 * computed by {@link #computeExtendsKerasCallableClass(CallGraph)} (issue 1099). False until computed, when not a method, and when the
 	 * walk finds no such class.
@@ -3307,6 +3313,135 @@ public class Function {
 		}
 
 		return new ScalarDType(dtypes.size() == 1 ? Kind.SCALAR : Kind.MIXED, Set.copyOf(dtypes));
+	}
+
+	/**
+	 * Computes whether each required, positional, non-{@code self} parameter not classified as a tensor receives only values TensorFlow
+	 * converts to a tensor under an {@code input_signature} (issue 1400): in every node of this function, its points-to set is nonempty and
+	 * each value in it is convertible ({@link #isConvertible}). A node whose IR can't be read leaves the parameter not convertible.
+	 *
+	 * @param callGraph The call graph.
+	 * @param builder The builder, whose pointer analysis is complete.
+	 * @see #isSignatureCandidate()
+	 */
+	public void computeConvertibleParameters(CallGraph callGraph, PythonSSAPropagationCallGraphBuilder builder) {
+		Set<CGNode> nodes;
+
+		try {
+			nodes = this.getNodes(callGraph);
+		} catch (CoreException e) {
+			LOG.warn("Can't determine whether the parameters of " + this + " receive values convertible to tensors.", e);
+			return;
+		}
+
+		PointerAnalysis<InstanceKey> pointerAnalysis = builder.getPointerAnalysis();
+		Map<Parameter, Boolean> ret = new HashMap<>();
+
+		for (Parameter param : this.getParameters()) {
+			if (param.isSelf() || param.isKeywordOnly() || param.hasDefault() || TRUE.equals(param.isTensor()))
+				continue;
+
+			// The first parameter of a node is the function object itself, so declaration index i is parameter i + 1.
+			int position = param.getIndex() + 1;
+			boolean convertible = !nodes.isEmpty();
+
+			for (CGNode node : nodes) {
+				IR ir = node.getIR();
+
+				if (ir == null || position >= ir.getNumberOfParameters()) {
+					convertible = false;
+					break;
+				}
+
+				PointerKey pointerKey = pointerAnalysis.getHeapModel().getPointerKeyForLocal(node, ir.getParameter(position));
+				OrdinalSet<InstanceKey> pointsToSet = pointerAnalysis.getPointsToSet(pointerKey);
+
+				convertible = !pointsToSet.isEmpty();
+
+				for (InstanceKey instanceKey : pointsToSet)
+					convertible &= isConvertible(instanceKey, pointerAnalysis, new HashSet<>());
+
+				if (!convertible)
+					break;
+			}
+
+			LOG.info("Parameter " + param.getName() + " of " + this + (convertible ? " receives" : " may not receive")
+					+ " only values convertible to tensors.");
+			ret.put(param, convertible);
+		}
+
+		this.convertibleParameters = ret;
+	}
+
+	/**
+	 * Returns true iff TensorFlow converts the given value to a tensor under an {@code input_signature} (issue 1400): a Python {@code int},
+	 * {@code float} or {@code bool}, as the engine reads it ({@link PythonScalarDTypes#of}); a {@code str} constant; or a {@code list}
+	 * whose elements, as its object catalog names them, are each one of those numbers or such a list.
+	 * <p>
+	 * TODO: A list's elements are read from the fields its object catalog names, by constant index. An element stored otherwise, as by
+	 * {@code append} or a concatenation, isn't among them, so such a list is judged only by its literal elements. A list whose catalog
+	 * names no element isn't convertible, since its contents are unknown. Only a {@code str} constant is read as a string, so a {@code str}
+	 * of unknown value isn't convertible either.
+	 *
+	 * @param instanceKey The value.
+	 * @param pointerAnalysis The pointer analysis.
+	 * @param path The lists enclosing the value, so that a list holding itself isn't examined forever.
+	 * @return True iff the value is convertible to a tensor.
+	 */
+	private static boolean isConvertible(InstanceKey instanceKey, PointerAnalysis<InstanceKey> pointerAnalysis, Set<InstanceKey> path) {
+		if (isPythonNumber(instanceKey) || instanceKey instanceof ConstantKey<?> constantKey && constantKey.getValue() instanceof String)
+			return true;
+
+		if (!(instanceKey instanceof AllocationSiteInNode || instanceKey instanceof ScopeMappingInstanceKey
+				|| instanceKey instanceof ConcreteTypeKey))
+			return false;
+
+		InstanceKey container = instanceKey instanceof ConcreteTypeKey ? instanceKey : getAllocationSiteInNode(instanceKey);
+
+		if (!PythonTypes.list.equals(container.concreteType().getReference()) || !path.add(container))
+			return false;
+
+		boolean hasElement = false;
+
+		for (IField field : container.concreteType().getAllInstanceFields()) {
+			String index = field.getName().toString();
+
+			if (index.isEmpty() || !index.chars().allMatch(Character::isDigit))
+				continue;
+
+			OrdinalSet<InstanceKey> elements = pointerAnalysis
+					.getPointsToSet(pointerAnalysis.getHeapModel().getPointerKeyForInstanceField(container, field));
+
+			if (elements.isEmpty())
+				continue;
+
+			hasElement = true;
+
+			for (InstanceKey element : elements)
+				if (!(isPythonNumber(element) || isConvertibleList(element, pointerAnalysis, path))) {
+					path.remove(container);
+					return false;
+				}
+		}
+
+		path.remove(container);
+		return hasElement;
+	}
+
+	/**
+	 * Returns true iff the given value is a {@code list} convertible to a tensor ({@link #isConvertible}), and not a {@code str}, which
+	 * TensorFlow doesn't convert beside numbers.
+	 */
+	private static boolean isConvertibleList(InstanceKey instanceKey, PointerAnalysis<InstanceKey> pointerAnalysis, Set<InstanceKey> path) {
+		return !(instanceKey instanceof ConstantKey<?>) && isConvertible(instanceKey, pointerAnalysis, path);
+	}
+
+	/**
+	 * Returns true iff the engine reads the given value as a Python {@code int}, {@code float} or {@code bool}
+	 * ({@link PythonScalarDTypes#of}).
+	 */
+	private static boolean isPythonNumber(InstanceKey instanceKey) {
+		return EnumSet.of(Kind.SCALAR, Kind.MIXED, Kind.INT_OF_UNKNOWN_VALUE).contains(PythonScalarDTypes.of(instanceKey).kind());
 	}
 
 	/**
@@ -8429,16 +8564,61 @@ public class Function {
 	}
 
 	/**
-	 * Returns true iff this function is left decorated with {@code @tf.function} after the refactoring, and so could carry an
-	 * {@code input_signature}: it is converted to hybrid, or it is already hybrid and stays hybrid, whether it is reconfigured or kept as
-	 * it is because a precondition fails. A function converted to eager and an eager function left eager are not (#1167). A function whose
-	 * hybridity is unknown ({@link #isHybrid()} is {@code null}) is not a candidate either, which is conservative: it is counted only once
-	 * it is known to be decorated.
+	 * Returns true iff this function is a candidate for an {@code input_signature}: one that can carry a signature, whether or not the
+	 * refactoring gives it one (#1400). That holds when all of these do:
+	 * <ol>
+	 * <li>It is left decorated with {@code @tf.function} after the refactoring ({@link #isDecoratedAfterRefactoring()}, #1167).</li>
+	 * <li>Each parameter other than {@code self} and those declaring a default is a tensor or a container of tensors
+	 * ({@link Parameter#isTensor()}), or receives only values TensorFlow converts to tensors: Python {@code int}, {@code float},
+	 * {@code bool} or {@code str} values, or lists of numbers, nested lists included ({@link #computeConvertibleParameters}).</li>
+	 * <li>It declares no {@code **kwargs} parameter, whatever its callers pass ({@link #hasVariableKeywordParameter()}).</li>
+	 * <li>It declares no keyword-only parameter without a default value, which TensorFlow rejects beside any {@code input_signature}.</li>
+	 * </ol>
+	 * The conditions say what can be refactored; the preconditions still decide what is. As in the evaluator's hybridization candidate
+	 * filter, a fact the analysis leaves unknown counts against the function.
+	 *
+	 * @return True iff this function is an input-signature candidate.
+	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1400">Issue 1400</a>
+	 */
+	public boolean isSignatureCandidate() {
+		if (!this.isDecoratedAfterRefactoring() || this.hasVariableKeywordParameter())
+			return false;
+
+		for (Parameter param : this.getParameters()) {
+			if (param.isSelf() || param.hasDefault())
+				continue;
+
+			if (param.isKeywordOnly())
+				return false;
+
+			if (!TRUE.equals(param.isTensor()) && !TRUE.equals(this.convertibleParameters.get(param)))
+				return false;
+		}
+
+		return true;
+	}
+
+	/**
+	 * Returns true iff this function declares a positional parameter, other than {@code self}, that has no default value and is not
+	 * classified as a tensor, so that whether it is an input-signature candidate depends on what that parameter receives (#1400).
+	 *
+	 * @return True iff some required, positional, non-{@code self} parameter is not known to be a tensor.
+	 */
+	public boolean hasRequiredNonTensorParameter() {
+		return this.getParameters().stream()
+				.anyMatch(p -> !p.isSelf() && !p.isKeywordOnly() && !p.hasDefault() && !TRUE.equals(p.isTensor()));
+	}
+
+	/**
+	 * Returns true iff this function is left decorated with {@code @tf.function} after the refactoring: it is converted to hybrid, or it is
+	 * already hybrid and stays hybrid, whether it is reconfigured or kept as it is because a precondition fails. A function converted to
+	 * eager and an eager function left eager are not (#1167). A function whose hybridity is unknown ({@link #isHybrid()} is {@code null})
+	 * is not either, which is conservative: it is counted only once it is known to be decorated.
 	 *
 	 * @return True iff this function is decorated with {@code @tf.function} after the refactoring.
 	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1167">Issue 1167</a>
 	 */
-	public boolean isSignatureCandidate() {
+	private boolean isDecoratedAfterRefactoring() {
 		if (this.appliesTransformation(CONVERT_TO_HYBRID))
 			return true;
 
