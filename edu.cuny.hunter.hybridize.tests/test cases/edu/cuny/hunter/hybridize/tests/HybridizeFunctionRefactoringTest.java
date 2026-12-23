@@ -13703,23 +13703,24 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 	@Test
 	public void testCoraDataPrepBarren() throws Exception {
-		// These five Cora data-prep methods are numpy/list-only and perform no tensor computation. `split_labels` joined this group at the
-		// Ariadne 0.52.36 bump: its former tensor-computation flag came from a loop-carried `list` concatenation wrongly typed as a tensor
-		// (wala/ML#750), fixed in 0.52.36 (wala/ML#627), so it is now correctly barren. Asserting "not a tensor computation" (not strictly
-		// `false`) tolerates a `null` verdict, which arises when the method is declined for another reason before tensor computation is
-		// computed.
+		// These four Cora data-prep methods are numpy/list-only and perform no tensor computation. Asserting "not a tensor computation"
+		// (not
+		// strictly `false`) tolerates a `null` verdict, which arises when the method is declined for another reason before tensor
+		// computation is computed.
 		for (String barren : List.of("Cora.build_graph", "Cora.encode_labels", "Cora.split_labels._get_labels",
-				"Cora.split_labels._sample_mask", "Cora.split_labels"))
+				"Cora.split_labels._sample_mask"))
 			assertNotEquals(barren + " is numpy-only data preparation and must not report a tensor computation (#774, wala/ML#750).", TRUE,
 					getFunction(barren).getHasTensorComputation());
 
 		// `sample_train_nodes` compares its parameter, `labels == cls`, and passes the result to `np.where`. Since Ariadne 0.52.129 models
 		// `np.where` (wala/ML#1550), the comparison feeds that summary and is typed. An operator over a parameter carries the parameter's
 		// origin (wala/ML#726): under tracing, `labels` is a symbolic tensor and `==` is `tf.equal`. So the method performs a tensor
-		// computation when hybridized.
-		assertEquals(
-				"`sample_train_nodes` compares its tensor parameter, a tensor computation once it is traced (wala/ML#726, wala/ML#1550).",
-				TRUE, getFunction("Cora.sample_train_nodes").getHasTensorComputation());
+		// computation when hybridized, and so does `split_labels`, which calls it with its own parameter. Before that bump, both were
+		// barren
+		// once Ariadne 0.52.36 stopped typing a loop-carried `list` concatenation as a tensor (wala/ML#750, wala/ML#627).
+		for (String computing : List.of("Cora.sample_train_nodes", "Cora.split_labels"))
+			assertEquals(computing + " compares a tensor parameter, a tensor computation once it is traced (wala/ML#726, wala/ML#1550).",
+					TRUE, getFunction(computing).getHasTensorComputation());
 	}
 
 	/**
