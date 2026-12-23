@@ -15279,6 +15279,9 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * <li>{@code objects}, whose parameter receives an object, and {@code mixed_lists}, whose list holds one.</li>
 	 * <li>{@code appended_lists}, whose list holds an appended {@code str} beside a number.</li>
 	 * <li>{@code ragged_lists}, whose nested lists differ in length.</li>
+	 * <li>{@code text_or_lists}, whose parameter receives a {@code str} at one call and a list at another, and
+	 * {@code differently_shaped_lists}, whose receives lists of two shapes, since no one {@code TensorSpec} fits either.</li>
+	 * <li>{@code index_stored_lists}, whose list has an object stored at a computed index, so its contents are unknown.</li>
 	 * <li>{@code extended_lists}, whose list is filled by {@code extend}. TODO: The engine doesn't model {@code extend}, which leaves the
 	 * list's catalog empty, so its contents are unknown (https://github.com/wala/ML/issues/1070).</li>
 	 * <li>{@code keywords}, which declares {@code **kwargs}, and {@code keyword_only}, which declares a keyword-only parameter without a

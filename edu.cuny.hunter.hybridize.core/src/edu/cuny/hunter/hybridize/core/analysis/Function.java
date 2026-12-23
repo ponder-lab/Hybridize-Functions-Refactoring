@@ -3320,9 +3320,9 @@ public class Function {
 	 * Computes whether each required, positional, non-{@code self} parameter not classified as a tensor receives only values TensorFlow
 	 * converts to a tensor under an {@code input_signature} (issue 1400). A parameter whose engine readings as a Python scalar
 	 * ({@link PythonScalarDTypes#ofValue}), joined over this function's nodes by {@link #joinScalarDTypes}, are numbers is convertible, as
-	 * {@link #isPythonNumber(ScalarDType)} reads them. Otherwise, it is convertible when, in every node, its points-to set is nonempty and
-	 * each value in it is a {@code str} constant or a list convertible to a tensor ({@link #listShape}). A node whose IR can't be read
-	 * leaves the parameter not convertible.
+	 * {@link #isPythonNumber(ScalarDType)} reads them. Otherwise, it is convertible when, in every node, its points-to set is nonempty, and
+	 * the values in all of them are of one kind, so that one {@code TensorSpec} fits them: all {@code str} constants, or all lists
+	 * convertible to a tensor ({@link #listShape}) of one shape. A node whose IR can't be read leaves the parameter not convertible.
 	 *
 	 * @param callGraph The call graph.
 	 * @param builder The builder, whose pointer analysis is complete.
@@ -3349,6 +3349,8 @@ public class Function {
 			int position = param.getIndex() + 1;
 			List<ScalarDType> readings = new ArrayList<>();
 			boolean convertibleValues = !nodes.isEmpty();
+			boolean strings = false;
+			Set<List<Set<Object>>> shapes = new HashSet<>();
 
 			for (CGNode node : nodes) {
 				IR ir = node.getIR();
@@ -3368,8 +3370,20 @@ public class Function {
 				convertibleValues &= !pointsToSet.isEmpty();
 
 				for (InstanceKey instanceKey : pointsToSet)
-					convertibleValues &= isStringConstant(instanceKey) || listShape(instanceKey, pointerAnalysis, new HashSet<>()) != null;
+					if (isStringConstant(instanceKey))
+						strings = true;
+					else {
+						List<Set<Object>> shape = listShape(instanceKey, pointerAnalysis, new HashSet<>());
+
+						if (shape == null)
+							convertibleValues = false;
+						else
+							shapes.add(shape);
+					}
 			}
+
+			// One kind of value, so that one `TensorSpec` fits them all: strings, or lists of one shape.
+			convertibleValues &= strings != !shapes.isEmpty() && shapes.size() <= 1;
 
 			boolean convertible = isPythonNumber(joinScalarDTypes(readings)) || convertibleValues;
 
