@@ -88,8 +88,8 @@ public class EvaluateHybridizeFunctionRefactoringHandler extends EvaluateRefacto
 	/**
 	 * One row per candidate function able to carry an {@code input_signature}: left decorated with {@code @tf.function} after the
 	 * refactoring (#1167), with parameters other than {@code self} and defaulted ones that are tensors, tensor-like, or receive only Python
-	 * numbers, strings or lists of numbers, and with no {@code **kwargs} and no keyword-only parameter without a default (#1400); see
-	 * {@link Function#isSignatureCandidate()}.
+	 * numbers, strings or non-ragged lists of numbers, and with no {@code **kwargs} and no keyword-only parameter without a default
+	 * (#1400); see {@link Function#isSignatureCandidate()}.
 	 */
 	private static final String SIGNATURE_CANDIDATES_CSV_FILENAME = "signature_candidates.csv";
 
@@ -691,61 +691,62 @@ public class EvaluateHybridizeFunctionRefactoringHandler extends EvaluateRefacto
 	 * @throws IOException If the file cannot be written.
 	 */
 	private static void writeReadme() throws IOException {
-		Files.writeString(Path.of(README_FILENAME), """
-				# Evaluation output
+		Files.writeString(Path.of(README_FILENAME),
+				"""
+						# Evaluation output
 
-				Emitted by the Hybridize Functions evaluator. The CSVs append across runs; this file is rewritten each run. Each file is
-				named for what a single row is
-				(<https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/854>). Function identity is the key
-				(subject, function, module, relative path, beginning line): the line number is part of the key because Python legally
-				rebinds one name in one module, and the name columns alone cannot tell such twins apart
-				(<https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/860>):
+						Emitted by the Hybridize Functions evaluator. The CSVs append across runs; this file is rewritten each run. Each file is
+						named for what a single row is
+						(<https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/854>). Function identity is the key
+						(subject, function, module, relative path, beginning line): the line number is part of the key because Python legally
+						rebinds one name in one module, and the name columns alone cannot tell such twins apart
+						(<https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/860>):
 
-				| File | One row per |
-				| ---- | ----------- |
-				| `results.csv` | evaluated project (subject). Its `signature candidate functions` column counts \
-				`signature_candidates.csv`'s rows, and its `hybridized functions with input signature` column counts the candidates \
-				converted to hybrid (`CONVERT_TO_HYBRID`) whose new decorator carries an `input_signature`; with the `RECONFIGURE` \
-				count, these are the signatures the refactoring adds or changes. |
-				| `functions.csv` | function considered by the refactoring. |
-				| `candidate_functions.csv` | candidate function: one that is already hybrid or has a tensor-like parameter. |
-				| `signature_candidates.csv` | candidate function able to carry an `input_signature`, whether or not the refactoring \
-				gives it one. It is left decorated with `@tf.function` after the refactoring: converted to hybrid, or hybrid and \
-				staying hybrid, whether reconfigured or kept because a precondition fails. Its parameters other than `self` and those \
-				with a default are tensors, tensor-like, or receive only values TensorFlow converts to tensors: Python numbers, \
-				strings, or lists of numbers, nested ones included. It declares no `**kwargs` and no keyword-only parameter without \
-				a default. A fact the analysis leaves unknown excludes the function. |
-				| `transformations.csv` | (candidate function, transformation). |
-				| `optimizable.csv` | candidate function passing the preconditions. |
-				| `nonoptimizable.csv` | candidate function failing a precondition. |
-				| `failed_preconditions.csv` | error-severity status entry of a failing candidate. |
-				| `statuses.csv` | refactoring status entry of a considered function. |
-				| `decorators.csv` | (function, decorator name). |
-				| `calls.csv` | resolved call expression (emitted only when `outputCalls` is set). |
-				| `calls_summary.csv` | project whose calls are collected: the number of its call expressions that were resolved, \
-				left unresolved, and skipped on an error while resolving them (emitted only when `outputCalls` is set). Expressions \
-				are counted one by one, while `calls.csv` has a row per distinct (callee, expression), so the resolved count can \
-				exceed the project's rows there. `ast manager ready` is whether PyDev had restored the project's modules when its \
-				calls were collected, which tells calls left unresolved for want of them from a project with none to resolve: it's \
-				what the collection's own wait found, even if the evaluator's earlier wait for the project timed out, or, when the \
-				project has no Python file to collect from, what the earlier wait found, and `false` if neither waited. \
-				`ast manager wait ms` is how long both waits lasted in all, in milliseconds, and `0` if neither waited. |
-				| `blocked_parameters.csv` | (parameter that blocked input-signature inference, absence reason): a parameter \
-				for which several reasons hold has a row for each. |
-				| `tensor_specs.csv` | `TensorSpec` of a modeled input signature, keyed by (function, source, param index). A signature \
-				spans one row per non-`self` parameter, so per-signature facts (content, relation to a supplied signature, and absence \
-				reason) are in `functions.csv`, not here. Modeled, not written into source: every considered function is included, \
-				with no optimizability gate, so a function that failed a precondition still contributes rows. Join on the primary key \
-				columns against `optimizable.csv` to restrict to functions that pass the preconditions. |
-				| `signature_absences.csv` | recorded input-signature absence: a (blocking parameter, reason), one row for each \
-				reason of a parameter for which several hold; a function-level reason; inference that never ran \
-				(`NOT_ATTEMPTED`); or a supplied signature that could not be modeled (`UNMODELED`). Together with \
-				`tensor_specs.csv`, every considered function contributes at least one row. |
-				| `parameters.csv` | non-`self` declared parameter. |
-				| `parameter_dimensions.csv` | (non-`self` parameter, inferred tensor type, dimension). |
-				| `depth_limited.csv` | points-to result abandoned at the targeted CFA depth. |
-				| `skipped_scripts.csv` | script left out as uncovered by any source folder (`skipScriptsOutsidePythonPath`). |
-				""");
+						| File | One row per |
+						| ---- | ----------- |
+						| `results.csv` | evaluated project (subject). Its `signature candidate functions` column counts \
+						`signature_candidates.csv`'s rows, and its `hybridized functions with input signature` column counts the candidates \
+						converted to hybrid (`CONVERT_TO_HYBRID`) whose new decorator carries an `input_signature`; with the `RECONFIGURE` \
+						count, these are the signatures the refactoring adds or changes. |
+						| `functions.csv` | function considered by the refactoring. |
+						| `candidate_functions.csv` | candidate function: one that is already hybrid or has a tensor-like parameter. |
+						| `signature_candidates.csv` | candidate function able to carry an `input_signature`, whether or not the refactoring \
+						gives it one. It is left decorated with `@tf.function` after the refactoring: converted to hybrid, or hybrid and \
+						staying hybrid, whether reconfigured or kept because a precondition fails. Its parameters other than `self` and those \
+						with a default are tensors, tensor-like, or receive only values TensorFlow converts to tensors: Python numbers, \
+						strings, or lists of numbers, nested ones included when not ragged. It declares no `**kwargs` and no keyword-only parameter without \
+						a default. A fact the analysis leaves unknown excludes the function. |
+						| `transformations.csv` | (candidate function, transformation). |
+						| `optimizable.csv` | candidate function passing the preconditions. |
+						| `nonoptimizable.csv` | candidate function failing a precondition. |
+						| `failed_preconditions.csv` | error-severity status entry of a failing candidate. |
+						| `statuses.csv` | refactoring status entry of a considered function. |
+						| `decorators.csv` | (function, decorator name). |
+						| `calls.csv` | resolved call expression (emitted only when `outputCalls` is set). |
+						| `calls_summary.csv` | project whose calls are collected: the number of its call expressions that were resolved, \
+						left unresolved, and skipped on an error while resolving them (emitted only when `outputCalls` is set). Expressions \
+						are counted one by one, while `calls.csv` has a row per distinct (callee, expression), so the resolved count can \
+						exceed the project's rows there. `ast manager ready` is whether PyDev had restored the project's modules when its \
+						calls were collected, which tells calls left unresolved for want of them from a project with none to resolve: it's \
+						what the collection's own wait found, even if the evaluator's earlier wait for the project timed out, or, when the \
+						project has no Python file to collect from, what the earlier wait found, and `false` if neither waited. \
+						`ast manager wait ms` is how long both waits lasted in all, in milliseconds, and `0` if neither waited. |
+						| `blocked_parameters.csv` | (parameter that blocked input-signature inference, absence reason): a parameter \
+						for which several reasons hold has a row for each. |
+						| `tensor_specs.csv` | `TensorSpec` of a modeled input signature, keyed by (function, source, param index). A signature \
+						spans one row per non-`self` parameter, so per-signature facts (content, relation to a supplied signature, and absence \
+						reason) are in `functions.csv`, not here. Modeled, not written into source: every considered function is included, \
+						with no optimizability gate, so a function that failed a precondition still contributes rows. Join on the primary key \
+						columns against `optimizable.csv` to restrict to functions that pass the preconditions. |
+						| `signature_absences.csv` | recorded input-signature absence: a (blocking parameter, reason), one row for each \
+						reason of a parameter for which several hold; a function-level reason; inference that never ran \
+						(`NOT_ATTEMPTED`); or a supplied signature that could not be modeled (`UNMODELED`). Together with \
+						`tensor_specs.csv`, every considered function contributes at least one row. |
+						| `parameters.csv` | non-`self` declared parameter. |
+						| `parameter_dimensions.csv` | (non-`self` parameter, inferred tensor type, dimension). |
+						| `depth_limited.csv` | points-to result abandoned at the targeted CFA depth. |
+						| `skipped_scripts.csv` | script left out as uncovered by any source folder (`skipScriptsOutsidePythonPath`). |
+						""");
 	}
 
 	/**
