@@ -119,6 +119,7 @@ import org.python.pydev.parser.visitors.NodeUtils;
 import com.google.common.collect.Sets;
 import com.google.common.collect.Sets.SetView;
 import com.ibm.wala.cast.ipa.callgraph.AstGlobalPointerKey;
+import com.ibm.wala.cast.ipa.callgraph.AstPointerKeyFactory;
 import com.ibm.wala.cast.ipa.callgraph.ScopeMappingInstanceKeys.ScopeMappingInstanceKey;
 import com.ibm.wala.cast.loader.AstMethod;
 import com.ibm.wala.cast.python.ipa.callgraph.PythonSSAPropagationCallGraphBuilder;
@@ -3317,8 +3318,11 @@ public class Function {
 
 	/**
 	 * Computes whether each required, positional, non-{@code self} parameter not classified as a tensor receives only values TensorFlow
-	 * converts to a tensor under an {@code input_signature} (issue 1400): in every node of this function, its points-to set is nonempty and
-	 * each value in it is convertible ({@link #isConvertible}). A node whose IR can't be read leaves the parameter not convertible.
+	 * converts to a tensor under an {@code input_signature} (issue 1400). A parameter whose engine readings as a Python scalar
+	 * ({@link PythonScalarDTypes#ofValue}), joined over this function's nodes by {@link #joinScalarDTypes}, are numbers is convertible, as
+	 * {@link #isPythonNumber(ScalarDType)} reads them. Otherwise, it is convertible when, in every node, its points-to set is nonempty and
+	 * each value in it is a {@code str} constant or a list convertible to a tensor ({@link #listShape}). A node whose IR can't be read
+	 * leaves the parameter not convertible.
 	 *
 	 * @param callGraph The call graph.
 	 * @param builder The builder, whose pointer analysis is complete.
@@ -3343,27 +3347,31 @@ public class Function {
 
 			// The first parameter of a node is the function object itself, so declaration index i is parameter i + 1.
 			int position = param.getIndex() + 1;
-			boolean convertible = !nodes.isEmpty();
+			List<ScalarDType> readings = new ArrayList<>();
+			boolean convertibleValues = !nodes.isEmpty();
 
 			for (CGNode node : nodes) {
 				IR ir = node.getIR();
 
 				if (ir == null || position >= ir.getNumberOfParameters()) {
-					convertible = false;
-					break;
+					readings.add(ScalarDType.UNKNOWN);
+					convertibleValues = false;
+					continue;
 				}
 
-				PointerKey pointerKey = pointerAnalysis.getHeapModel().getPointerKeyForLocal(node, ir.getParameter(position));
-				OrdinalSet<InstanceKey> pointsToSet = pointerAnalysis.getPointsToSet(pointerKey);
+				int value = ir.getParameter(position);
+				readings.add(PythonScalarDTypes.ofValue(builder, node, value));
 
-				convertible = !pointsToSet.isEmpty();
+				OrdinalSet<InstanceKey> pointsToSet = pointerAnalysis
+						.getPointsToSet(pointerAnalysis.getHeapModel().getPointerKeyForLocal(node, value));
+
+				convertibleValues &= !pointsToSet.isEmpty();
 
 				for (InstanceKey instanceKey : pointsToSet)
-					convertible &= isConvertible(instanceKey, pointerAnalysis, new HashSet<>());
-
-				if (!convertible)
-					break;
+					convertibleValues &= isStringConstant(instanceKey) || listShape(instanceKey, pointerAnalysis, new HashSet<>()) != null;
 			}
+
+			boolean convertible = isPythonNumber(joinScalarDTypes(readings)) || convertibleValues;
 
 			LOG.info("Parameter " + param.getName() + " of " + this + (convertible ? " receives" : " may not receive")
 					+ " only values convertible to tensors.");
@@ -3374,74 +3382,99 @@ public class Function {
 	}
 
 	/**
-	 * Returns true iff TensorFlow converts the given value to a tensor under an {@code input_signature} (issue 1400): a Python {@code int},
-	 * {@code float} or {@code bool}, as the engine reads it ({@link PythonScalarDTypes#of}); a {@code str} constant; or a {@code list}
-	 * whose elements, as its object catalog names them, are each one of those numbers or such a list.
+	 * The fields of a list's object catalog that hold elements stored other than at a constant index: by {@code append}, by a
+	 * concatenation, a repetition or {@code +=}, and at an index the engine can't read. A list whose catalog names one has no length the
+	 * catalog shows.
+	 */
+	private static final Set<String> LIST_CONTENTS_FIELDS = Set.of(PythonSSAPropagationCallGraphBuilder.LIST_APPEND_CONTENTS_FIELD,
+			PythonSSAPropagationCallGraphBuilder.LIST_OPERATION_CONTENTS_FIELD,
+			PythonSSAPropagationCallGraphBuilder.LIST_UNREAD_INDEX_STORES_FIELD);
+
+	/**
+	 * The shape of the tensor TensorFlow converts the given list to under an {@code input_signature} (issue 1400), as the list's object
+	 * catalog shows it, or {@code null} if the value isn't such a list or its contents are unknown. A list converts when every element its
+	 * catalog holds is a Python number ({@link PythonScalarDTypes#of}), or every element is such a list and all of them have one shape, so
+	 * that the result isn't ragged. Each dimension of the shape is the set of constant indices the catalog names at that depth, or
+	 * {@code null} at the outermost depth when the list also holds elements stored otherwise ({@link #LIST_CONTENTS_FIELDS}), so that its
+	 * length is unknown; a nested list must show its length.
 	 * <p>
-	 * TODO: A list's elements are read from the fields its object catalog names, by constant index. An element stored otherwise, as by
-	 * {@code append} or a concatenation, isn't among them, so such a list is judged only by its literal elements. A list whose catalog
-	 * names no element isn't convertible, since its contents are unknown. Only a {@code str} constant is read as a string, so a {@code str}
-	 * of unknown value isn't convertible either.
+	 * A catalog entry that isn't a constant is a store at a computed index, so the list's contents are unknown. TODO: A list whose catalog
+	 * is empty is unknown too: the engine doesn't model {@code extend}, which leaves the catalog empty
+	 * (https://github.com/wala/ML/issues/1070). For the same reason, a list holding constant-index elements that is then extended is read
+	 * by those elements alone.
 	 *
 	 * @param instanceKey The value.
 	 * @param pointerAnalysis The pointer analysis.
 	 * @param path The lists enclosing the value, so that a list holding itself isn't examined forever.
-	 * @return True iff the value is convertible to a tensor.
+	 * @return The shape, one index set per depth, or {@code null} if the value isn't a list convertible to a tensor.
 	 */
-	private static boolean isConvertible(InstanceKey instanceKey, PointerAnalysis<InstanceKey> pointerAnalysis, Set<InstanceKey> path) {
-		if (isPythonNumber(instanceKey) || instanceKey instanceof ConstantKey<?> constantKey && constantKey.getValue() instanceof String)
-			return true;
-
+	private static List<Set<Object>> listShape(InstanceKey instanceKey, PointerAnalysis<InstanceKey> pointerAnalysis,
+			Set<InstanceKey> path) {
 		if (!(instanceKey instanceof AllocationSiteInNode || instanceKey instanceof ScopeMappingInstanceKey
-				|| instanceKey instanceof ConcreteTypeKey))
-			return false;
+				|| instanceKey instanceof ConcreteTypeKey) || !(pointerAnalysis.getHeapModel() instanceof AstPointerKeyFactory factory))
+			return null;
 
-		InstanceKey container = instanceKey instanceof ConcreteTypeKey ? instanceKey : getAllocationSiteInNode(instanceKey);
+		InstanceKey list = instanceKey instanceof ConcreteTypeKey ? instanceKey : getAllocationSiteInNode(instanceKey);
 
-		if (!PythonTypes.list.equals(container.concreteType().getReference()) || !path.add(container))
-			return false;
+		if (!PythonTypes.list.equals(list.concreteType().getReference()) || !path.add(list))
+			return null;
 
-		boolean hasElement = false;
+		try {
+			Set<Object> indices = new HashSet<>();
+			boolean knownLength = true;
+			boolean numbers = false;
+			List<Set<Object>> elementShape = null;
 
-		for (IField field : container.concreteType().getAllInstanceFields()) {
-			String index = field.getName().toString();
+			for (InstanceKey entry : pointerAnalysis.getPointsToSet(factory.getPointerKeyForObjectCatalog(list))) {
+				if (!(entry instanceof ConstantKey<?> name))
+					return null;
 
-			if (index.isEmpty() || !index.chars().allMatch(Character::isDigit))
-				continue;
+				if (LIST_CONTENTS_FIELDS.contains(name.getValue()))
+					knownLength = false;
+				else
+					indices.add(name.getValue());
 
-			OrdinalSet<InstanceKey> elements = pointerAnalysis
-					.getPointsToSet(pointerAnalysis.getHeapModel().getPointerKeyForInstanceField(container, field));
+				for (Iterator<PointerKey> it = factory.getPointerKeysForReflectedFieldRead(list, entry); it.hasNext();)
+					for (InstanceKey element : pointerAnalysis.getPointsToSet(it.next()))
+						if (isPythonNumber(PythonScalarDTypes.of(element)))
+							numbers = true;
+						else {
+							List<Set<Object>> shape = element instanceof ConstantKey<?> ? null : listShape(element, pointerAnalysis, path);
 
-			if (elements.isEmpty())
-				continue;
+							if (shape == null || shape.contains(null) || elementShape != null && !elementShape.equals(shape))
+								return null;
 
-			hasElement = true;
+							elementShape = shape;
+						}
+			}
 
-			for (InstanceKey element : elements)
-				if (!(isPythonNumber(element) || isConvertibleList(element, pointerAnalysis, path))) {
-					path.remove(container);
-					return false;
-				}
+			// Unknown contents, as for an empty catalog, or numbers beside lists, which don't convert together.
+			if (numbers == (elementShape != null))
+				return null;
+
+			List<Set<Object>> ret = new ArrayList<>();
+			ret.add(knownLength ? indices : null);
+
+			if (elementShape != null)
+				ret.addAll(elementShape);
+
+			return ret;
+		} finally {
+			path.remove(list);
 		}
+	}
 
-		path.remove(container);
-		return hasElement;
+	/** Returns true iff the given value is a {@code str} constant. */
+	private static boolean isStringConstant(InstanceKey instanceKey) {
+		return instanceKey instanceof ConstantKey<?> constantKey && constantKey.getValue() instanceof String;
 	}
 
 	/**
-	 * Returns true iff the given value is a {@code list} convertible to a tensor ({@link #isConvertible}), and not a {@code str}, which
-	 * TensorFlow doesn't convert beside numbers.
+	 * Returns true iff the given reading is of a Python {@code int}, {@code float} or {@code bool}: one dtype ({@link Kind#SCALAR}),
+	 * several ({@link Kind#MIXED}), or an {@code int} of unknown value ({@link Kind#INT_OF_UNKNOWN_VALUE}).
 	 */
-	private static boolean isConvertibleList(InstanceKey instanceKey, PointerAnalysis<InstanceKey> pointerAnalysis, Set<InstanceKey> path) {
-		return !(instanceKey instanceof ConstantKey<?>) && isConvertible(instanceKey, pointerAnalysis, path);
-	}
-
-	/**
-	 * Returns true iff the engine reads the given value as a Python {@code int}, {@code float} or {@code bool}
-	 * ({@link PythonScalarDTypes#of}).
-	 */
-	private static boolean isPythonNumber(InstanceKey instanceKey) {
-		return EnumSet.of(Kind.SCALAR, Kind.MIXED, Kind.INT_OF_UNKNOWN_VALUE).contains(PythonScalarDTypes.of(instanceKey).kind());
+	private static boolean isPythonNumber(ScalarDType reading) {
+		return EnumSet.of(Kind.SCALAR, Kind.MIXED, Kind.INT_OF_UNKNOWN_VALUE).contains(reading.kind());
 	}
 
 	/**
@@ -8570,7 +8603,8 @@ public class Function {
 	 * <li>It is left decorated with {@code @tf.function} after the refactoring ({@link #isDecoratedAfterRefactoring()}, #1167).</li>
 	 * <li>Each parameter other than {@code self} and those declaring a default is a tensor or a container of tensors
 	 * ({@link Parameter#isTensor()}), or receives only values TensorFlow converts to tensors: Python {@code int}, {@code float},
-	 * {@code bool} or {@code str} values, or lists of numbers, nested lists included ({@link #computeConvertibleParameters}).</li>
+	 * {@code bool} or {@code str} values, or lists of numbers, nested ones included when not ragged
+	 * ({@link #computeConvertibleParameters}).</li>
 	 * <li>It declares no {@code **kwargs} parameter, whatever its callers pass ({@link #hasVariableKeywordParameter()}).</li>
 	 * <li>It declares no keyword-only parameter without a default value, which TensorFlow rejects beside any {@code input_signature}.</li>
 	 * </ol>

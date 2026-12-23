@@ -15266,16 +15266,25 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 	/**
 	 * Pins the input-signature candidate conditions (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1400) on hybrid
-	 * functions. A required non-tensor parameter counts when it receives only values TensorFlow converts to tensors: {@code numbers}'s a
-	 * Python number, {@code texts}'s a {@code str}, {@code number_lists}'s a list of numbers and {@code nested_number_lists}'s a nested
-	 * one, so those are candidates. {@code objects}'s receives an object and {@code mixed_lists}'s a list holding one, so neither is;
-	 * {@code built_lists}'s list is filled by {@code append}, whose elements the list's object catalog doesn't name, so its contents are
-	 * unknown and it isn't either. {@code keywords} declares {@code **kwargs} and {@code keyword_only} a keyword-only parameter without a
-	 * default, so neither is; {@code keyword_only_default}'s keyword-only parameter has a default, so it is. {@code strings} is converted
-	 * to eager, so it is not decorated after the refactoring.
-	 * <p>
-	 * TODO: {@code appended_lists}'s list holds a number literal and an appended {@code str}, which TensorFlow can't convert together, yet
-	 * it is a candidate today: only the literal element is among those the list's object catalog names.
+	 * functions. A required non-tensor parameter counts when it receives only values TensorFlow converts to tensors:
+	 * <ul>
+	 * <li>{@code numbers}'s receives a Python number, and {@code computed_numbers}'s one computed by arithmetic, which the engine reads by
+	 * value though its points-to set is empty.</li>
+	 * <li>{@code texts}'s receives a {@code str}.</li>
+	 * <li>{@code number_lists}'s receives a list of numbers, {@code nested_number_lists}'s a nested one, {@code built_lists}'s one filled
+	 * by {@code append}, and {@code concatenated_lists}'s a concatenation, whose elements the lists' object catalogs hold.</li>
+	 * </ul>
+	 * These are not candidates:
+	 * <ul>
+	 * <li>{@code objects}, whose parameter receives an object, and {@code mixed_lists}, whose list holds one.</li>
+	 * <li>{@code appended_lists}, whose list holds an appended {@code str} beside a number.</li>
+	 * <li>{@code ragged_lists}, whose nested lists differ in length.</li>
+	 * <li>{@code extended_lists}, whose list is filled by {@code extend}. TODO: The engine doesn't model {@code extend}, which leaves the
+	 * list's catalog empty, so its contents are unknown (https://github.com/wala/ML/issues/1070).</li>
+	 * <li>{@code keywords}, which declares {@code **kwargs}, and {@code keyword_only}, which declares a keyword-only parameter without a
+	 * default. {@code keyword_only_default}'s keyword-only parameter has a default, so it is a candidate.</li>
+	 * <li>{@code strings}, which is converted to eager, so it is not decorated after the refactoring.</li>
+	 * </ul>
 	 */
 	@Test
 	public void testSignatureCandidateConditions() throws Exception {
@@ -15295,7 +15304,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertEquals(
 				"The candidates are the functions left decorated whose required parameters are tensors or receive only values convertible "
 						+ "to tensors, with no `**kwargs` and no keyword-only parameter lacking a default.",
-				Set.of("numbers", "texts", "number_lists", "nested_number_lists", "appended_lists", "keyword_only_default"),
+				Set.of("numbers", "computed_numbers", "texts", "number_lists", "nested_number_lists", "built_lists", "concatenated_lists",
+						"keyword_only_default"),
 				functions.stream().filter(Function::isSignatureCandidate).map(Function::getIdentifier).collect(toSet()));
 	}
 

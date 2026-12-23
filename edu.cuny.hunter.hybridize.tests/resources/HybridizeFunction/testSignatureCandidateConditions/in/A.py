@@ -41,6 +41,26 @@ def built_lists(x, l):
     return x * 2
 
 
+@tf.function
+def concatenated_lists(x, l):
+    return x * 2
+
+
+@tf.function
+def extended_lists(x, l):
+    return x * 2
+
+
+@tf.function
+def computed_numbers(x, n):
+    return x * n
+
+
+@tf.function
+def ragged_lists(x, l):
+    return x * 2
+
+
 class Config:
     pass
 
@@ -78,7 +98,17 @@ appended.append("a")
 appended_lists(tf.ones(3), appended)
 built = []
 built.append(1.0)
+built.append(2.0)
 built_lists(tf.ones(3), built)
+xs = [1.0]
+ys = [2.0]
+concatenated_lists(tf.ones(3), xs + ys)
+extended = []
+extended.extend([1.0, 2.0])
+extended_lists(tf.ones(3), extended)
+for k in range(3):
+    computed_numbers(tf.ones(3), k * 2)
+ragged_lists(tf.ones(3), [[1], [2, 3]])
 keywords(tf.ones(3))
 keyword_only(tf.ones(3), y=tf.ones(3))
 keyword_only_default(tf.ones(3))
