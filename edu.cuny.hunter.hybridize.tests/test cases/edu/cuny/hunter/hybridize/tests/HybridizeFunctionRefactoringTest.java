@@ -13848,6 +13848,30 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Pins a read of {@code Tensor.ndim} as eager-only (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1403). Only an
+	 * eager tensor has {@code ndim}; under {@code tf.function} the parameter is a symbolic tensor without it, so {@code tensor_ndim}'s rank
+	 * branch raises {@code AttributeError} at trace time, whether or not the decorator carries an input signature.
+	 * <p>
+	 * The two controls guard the receiver scoping: {@code ndim} is also an ordinary attribute of NumPy arrays and user objects, whose read
+	 * traces fine, so neither may block.
+	 */
+	@Test
+	public void testEagerOnlyNdimRead() throws Exception {
+		Function tensorNdim = getFunction("tensor_ndim");
+		assertTrue("`tensor_ndim` reads `ndim` off a tensor, which raises under tracing.", tensorNdim.getHasEagerOnlyCalls());
+		assertNull("`tensor_ndim` must not pass a precondition; reading `Tensor.ndim` raises under tracing.",
+				tensorNdim.getPassingPrecondition());
+		assertNotNull("`tensor_ndim` fails with HAS_EAGER_ONLY_CALLS.",
+				tensorNdim.getStatus().getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_EAGER_ONLY_CALLS.getCode()));
+
+		for (String name : List.of("array_ndim", "holder_ndim")) {
+			Function function = getFunction(name);
+			assertFalse("`" + name + "` reads `ndim` off a non-tensor, which traces fine.", function.getHasEagerOnlyCalls());
+			assertEquals("`" + name + "` still hybridizes (P1).", P1, function.getPassingPrecondition());
+		}
+	}
+
+	/**
 	 * Pins the training-surface eager-only precondition (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/836): the
 	 * Keras training-surface members ({@code fit}, {@code predict}, {@code evaluate}, the {@code *_on_batch} family) raise
 	 * {@code RuntimeError} inside a {@code tf.function} trace, so a function calling the framework's own endpoint must not hybridize.
