@@ -73,10 +73,18 @@ class EagerOnlyCallAnalysis {
 	 * {@code AttributeError: 'Tensor' object has no attribute 'numpy'} under tracing, whether or not the read value is called
 	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1100). Eagerly, {@code t.numpy} is a bound method.
 	 * <p>
+	 * {@code ndim} is the rank, an attribute only {@code EagerTensor} defines, so a function branching on {@code x.ndim} raises
+	 * {@code AttributeError: 'Tensor' object has no attribute 'ndim'} under tracing, with or without an input signature
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1403). The traceable spellings, {@code x.shape.rank},
+	 * {@code x.shape.ndims} and {@code tf.rank(x)}, are not tensor members and are unaffected.
+	 * <p>
 	 * {@code get_weights} is deliberately ABSENT: it is not a tensor member, and reading {@code layer.get_weights} without calling it does
 	 * not reach {@code batch_get_value}, so only its call (matched through {@link #EAGER_ONLY_METHOD_NAMES}) raises.
 	 */
-	private static final Set<String> EAGER_ONLY_TENSOR_MEMBER_NAMES = Set.of("numpy");
+	private static final Set<String> EAGER_ONLY_TENSOR_MEMBER_NAMES = Set.of("numpy", "ndim");
+
+	/** The origin set of an ndarray produced by numpy only, which is no symbolic tensor under tracing. */
+	private static final Set<TensorOrigin> NUMPY_ONLY = Set.of(TensorOrigin.NUMPY);
 
 	/** The Keras {@code Model.fit} member. */
 	private static final String FIT_MEMBER_NAME = "fit";
@@ -160,9 +168,9 @@ class EagerOnlyCallAnalysis {
 
 	/**
 	 * True iff {@code read} reads an eager-only tensor member ({@link #EAGER_ONLY_TENSOR_MEMBER_NAMES}) off a tensor-typed receiver. Unlike
-	 * the call form, the member name alone does not block: {@code numpy} is also an ordinary attribute of non-tensors (a user object's
-	 * field, the {@code tf.experimental.numpy} module), whose read traces fine, so the receiver must be typed as a tensor by the
-	 * tensor-type analysis.
+	 * the call form, the member name alone does not block: {@code numpy} and {@code ndim} are also ordinary attributes of non-tensors (a
+	 * user object's field, the {@code tf.experimental.numpy} module, a NumPy array's rank), whose read traces fine, so the receiver must be
+	 * typed as a tensor by the tensor-type analysis, and not as an ndarray produced by numpy only.
 	 *
 	 * @param node The node containing {@code read}.
 	 * @param read The attribute read to test.
@@ -175,7 +183,11 @@ class EagerOnlyCallAnalysis {
 			return false;
 
 		PointerKey receiver = this.pointerAnalysis.getHeapModel().getPointerKeyForLocal(node, read.getObjectRef());
-		return this.tensorTypedKeys.containsKey(receiver);
+		Set<TensorOrigin> origins = this.tensorTypedKeys.get(receiver);
+
+		// The analysis types an ndarray as a tensor, since it is tensor-convertible (wala/ML#724). A numpy-only receiver is an ndarray,
+		// which has `ndim` and traces fine (#1403).
+		return origins != null && !Util.producerOrigins(origins).equals(NUMPY_ONLY);
 	}
 
 	/**
