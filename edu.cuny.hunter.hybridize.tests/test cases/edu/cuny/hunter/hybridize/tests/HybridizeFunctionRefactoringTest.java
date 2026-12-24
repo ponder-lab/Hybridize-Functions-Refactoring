@@ -13864,6 +13864,14 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertNotNull("`tensor_ndim` fails with HAS_EAGER_ONLY_CALLS.",
 				tensorNdim.getStatus().getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_EAGER_ONLY_CALLS.getCode()));
 
+		// The boundary: a parameter fed only ndarrays still blocks, since under `tf.function` the argument becomes a symbolic tensor, and
+		// the
+		// parameter's origin is PARAMETER rather than NUMPY (wala/ML#726).
+		Function paramArrayNdim = getFunction("param_array_ndim");
+		assertTrue("`param_array_ndim` reads `ndim` off a parameter, a symbolic tensor under tracing.",
+				paramArrayNdim.getHasEagerOnlyCalls());
+		assertNull("`param_array_ndim` must not pass a precondition.", paramArrayNdim.getPassingPrecondition());
+
 		for (String name : List.of("array_ndim", "holder_ndim")) {
 			Function function = getFunction(name);
 			assertFalse("`" + name + "` reads `ndim` off a non-tensor, which traces fine.", function.getHasEagerOnlyCalls());
