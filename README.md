@@ -22,14 +22,10 @@ Once the plug-in and dependencies are installed, the refactoring can be run in t
 	1. Select a Python code entity.
 	1. Select "Hybridize function..." from the "Quick Access" dialog (CTRL-3).
 1. As a menu item.
-	1. Right-click on a Python code entity.
-	1. Under "Refactor," choose "Hybridize function..."
+	1. Select a PyDev project, source folder, Python file, or Python node.
+	1. Choose "Hybridize function..." from the selection's context menu or from the "Edit" menu.
 
 Currently, the refactoring works only via the package explorer and the outline views. You can either select a code entity to optimize or select multiple entities. In each case, the tool will find functions in the enclosing entity to refactor.
-
-### Update
-
-Due to https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/370, only the "command" is working.
 
 ## Installation
 
