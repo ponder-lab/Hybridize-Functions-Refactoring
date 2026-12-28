@@ -8,8 +8,9 @@ import tensorflow as tf
 # which is no container of them, so no conforming evidence remains for a specification,
 # and the reason recorded is that the only tensor evidence comes from the declared
 # failures, not that a container's form is unsupported. `use_list_pair` is the same with
-# only the list guarded, so its declared-failure evidence is the container alone. The conforming call precedes the guard, since a guard dominates
-# every later call in the same frame.
+# only the list guarded, so its declared-failure evidence is the container alone. Each
+# conforming call precedes the guards, since a guard dominates every later call in the
+# same frame.
 
 case = unittest.TestCase()
 

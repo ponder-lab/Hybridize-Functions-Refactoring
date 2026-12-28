@@ -7550,8 +7550,9 @@ public class Function {
 			// A parameter classified as a tensor from its type hint alone, in a function with no call-graph node, has no tensor types at
 			// all, so it has no evidence to exclude and falls through to the no-evidence disposition below (#984). A container that only
 			// expected-failure calls pass is such evidence too, though it carries no tensor types of its own (#978).
-			boolean expectedFailureEvidenceOnly = contexts.isEmpty() && (param.getTensorTypes() != null && !param.getTensorTypes().isEmpty()
-					|| TRUE.equals(param.isTensorContainer()) && FALSE.equals(param.isConformingTensorContainer()));
+			boolean expectedFailureEvidenceOnly = contexts.isEmpty()
+					&& ((param.getTensorTypes() != null && !param.getTensorTypes().isEmpty())
+							|| TRUE.equals(param.isTensorContainer()) && FALSE.equals(param.isConformingTensorContainer()));
 
 			// A container's element evidence outranks the parameter's own typing, and does so however much of the latter there is. A tuple
 			// of tensors reaching a parameter is reported as the union of its elements' types, so the flat typing here is those very
@@ -7645,9 +7646,8 @@ public class Function {
 					continue;
 				} else if (expectedFailureEvidenceOnly) {
 					// Tensor-typed, or passed a container of tensors, but only by calls the tests declare must fail, and the conforming
-					// callers
-					// passed no container either. Nothing a specification may be derived from is left, so the function is hybridized with a
-					// bare decorator.
+					// callers passed no container either. Nothing a specification may be derived from is left, so the function is
+					// hybridized with a bare decorator.
 					this.addInfo(INPUT_SIGNATURE_INFERENCE,
 							"Every tensor or container of tensors observed for parameter `" + param.getName() + "` of `" + this
 									+ "` comes from a call site "
