@@ -751,8 +751,8 @@ class StaticShapeReadAnalysis {
 	/**
 	 * Handles the invoke-instruction cases that need no callee descent: laundering ({@code tf.shape}/{@code size}/{@code rank}), slice
 	 * narrowing, static {@code K.int_shape}, the rank-only {@code K.ndim}, the sink tests ({@code tf.reshape}/{@code tf.range} targets;
-	 * {@code add_weight}), the {@code as_list()} call-result forwarding, and the rank-sensitive {@code len} sink (#809). Returns true iff
-	 * the invoke was fully handled here.
+	 * {@code add_weight}), the {@code as_list()} and {@code get_shape()} call-result forwarding, and the rank-sensitive {@code len} sink
+	 * (#809). Returns true iff the invoke was fully handled here.
 	 */
 	private boolean handleInvoke(CGNode node, PythonInvokeInstruction invoke, DefUse defUse, int valueNumber, boolean valueColored,
 			Map<Integer, Set<Integer>> valueProvenance, Map<Integer, AxisRead> shapeDescriptors, Deque<Integer> worklist,

@@ -14735,6 +14735,17 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertEquals("`get_shape_ranked` hybridizes (P1).", P1, ranked.getPassingPrecondition());
 		assertEquals("`get_shape_ranked` keeps its signature.", "[tf.TensorSpec(shape=(4, 3), dtype=tf.float32)]",
 				ranked.getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
+
+		Function wildcardAxis = findFunction(functions, "get_shape_wildcard_axis");
+		assertTrue("`get_shape_wildcard_axis` reads the wildcard axis of a known rank.", wildcardAxis.getHasUnresolvedStaticallyReadAxes());
+		assertEquals("`get_shape_wildcard_axis`'s signature is withheld.",
+				Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES),
+				wildcardAxis.getInferredInputSignatureAbsenceReason());
+
+		Function knownAxis = findFunction(functions, "get_shape_known_axis");
+		assertFalse("`get_shape_known_axis` reads a concrete axis.", knownAxis.getHasUnresolvedStaticallyReadAxes());
+		assertEquals("`get_shape_known_axis` keeps its signature.", "[tf.TensorSpec(shape=(None, 3), dtype=tf.float32)]",
+				knownAxis.getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
 	}
 
 	/**
