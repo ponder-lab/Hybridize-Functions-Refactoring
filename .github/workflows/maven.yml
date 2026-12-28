@@ -57,7 +57,7 @@ jobs:
     - name: Run Black
       run: black --fast --check --extend-exclude \/out .
     - name: Test the strip-and-re-infer harness
-      working-directory: edu.cuny.hunter.hybridize.eval/reinfer
+      working-directory: edu.cuny.hunter.hybridize.eval/scripts/reinfer
       run: python3.10 -m unittest -v test_spec test_strip test_join test_run test_runner
     - name: Install test requirements
       run: pip3.10 install -r edu.cuny.hunter.hybridize.tests/requirements.txt

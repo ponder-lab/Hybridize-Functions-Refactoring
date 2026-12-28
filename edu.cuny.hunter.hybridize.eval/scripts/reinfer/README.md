@@ -12,7 +12,7 @@ Stripping is required, not cosmetic. Ariadne reads a developer's signature as ty
 
 ```bash
 python3.10 run.py --manifest SUBJECTS/manifest.json --out OUT \
-	--eclipse <product>/hybridize-evaluator --runner ../run-headless-evaluator.sh \
+	--eclipse <product>/hybridize-evaluator --runner ../../run-headless-evaluator.sh \
 	--python /usr/local/bin/python3.10 --consumer <commit the product was built from> \
 	[--subjects-dir <dir>] [--ground-truth <dir>] [--config config.json] [--only <manifest path> ...] [--strip-only]
 ```
