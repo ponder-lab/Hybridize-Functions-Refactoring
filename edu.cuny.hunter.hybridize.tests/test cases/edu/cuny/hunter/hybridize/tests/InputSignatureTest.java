@@ -434,11 +434,11 @@ public class InputSignatureTest {
 
 	/**
 	 * The relation cases the strip-and-re-infer harness shares with this test
-	 * ({@code edu.cuny.hunter.hybridize.eval/reinfer/relation_cases.txt}). The harness restates {@link InputSignature#relate} in Python
-	 * because it runs outside the OSGi runtime; both sides read this one table, so a change to either order that the other does not share
-	 * fails a build.
+	 * ({@code edu.cuny.hunter.hybridize.eval/scripts/reinfer/relation_cases.txt}). The harness restates {@link InputSignature#relate} in
+	 * Python because it runs outside the OSGi runtime; both sides read this one table, so a change to either order that the other does not
+	 * share fails a build.
 	 */
-	private static final Path RELATION_CASES = Path.of("..", "edu.cuny.hunter.hybridize.eval", "reinfer", "relation_cases.txt");
+	private static final Path RELATION_CASES = Path.of("..", "edu.cuny.hunter.hybridize.eval", "scripts", "reinfer", "relation_cases.txt");
 
 	/**
 	 * Every case in the shared table relates as the table says. Only the combined relation is asserted here; the per-axis columns restrict

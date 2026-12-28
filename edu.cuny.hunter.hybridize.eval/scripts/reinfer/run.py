@@ -436,7 +436,9 @@ def harness_provenance(harness):
     tree = git(harness, "rev-parse", "HEAD:./")
     git(harness, "fetch", "-q", "origin", "main")
     main_tree = git(
-        harness, "rev-parse", "origin/main:edu.cuny.hunter.hybridize.eval/reinfer"
+        harness,
+        "rev-parse",
+        "origin/main:edu.cuny.hunter.hybridize.eval/scripts/reinfer",
     )
     on_main = (
         subprocess.run(

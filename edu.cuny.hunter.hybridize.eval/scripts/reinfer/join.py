@@ -101,6 +101,7 @@ PRECONDITION_FAILURE_JAVA = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "..",
     "..",
+    "..",
     "edu.cuny.hunter.hybridize.core",
     "src",
     "edu",

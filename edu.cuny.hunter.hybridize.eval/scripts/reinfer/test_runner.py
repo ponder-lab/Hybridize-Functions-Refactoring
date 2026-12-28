@@ -4,7 +4,10 @@ import tempfile
 import unittest
 
 RUNNER = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), os.pardir, "run-headless-evaluator.sh"
+    os.path.dirname(os.path.abspath(__file__)),
+    os.pardir,
+    os.pardir,
+    "run-headless-evaluator.sh",
 )
 
 
