@@ -21914,13 +21914,16 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * allocated in {@code Nested.call}'s own node, at two sites, so its callee may be two layers; measured on TensorFlow 2.9.3, decorating
 	 * it raises "tf.function only supports singleton tf.Variables created on the first call" once a retrace takes the other layer, and it
 	 * is refused for a first call on a retrace. {@code Configured.call} makes the same choice on a module constant, which the engine shows
-	 * fixed; measured on TensorFlow 2.9.3, decorated, it retraces without error, and it isn't refused.
+	 * fixed; measured on TensorFlow 2.9.3, decorated, it retraces without error, and it isn't refused. Nor is {@code Indexed.call}, which
+	 * calls each of two layers, allocated at two sites of one node, by constant index in a fixed order: measured on TensorFlow 2.9.3,
+	 * decorated, it retraces without error.
 	 */
 	@Test
 	public void testMayBuildLayersNestedChosenLayer() throws Exception {
 		Set<Function> functions = this.getFunctions();
 		assertMayBuildLayers(functions, "Nested.call", true, false, FIRST_CALL_ON_RETRACE);
 		assertMayBuildLayers(functions, "Configured.call", true, false, null);
+		assertMayBuildLayers(functions, "Indexed.call", true, false, null);
 	}
 
 	/**
