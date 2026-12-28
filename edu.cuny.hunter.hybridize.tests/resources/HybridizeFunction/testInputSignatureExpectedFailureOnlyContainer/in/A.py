@@ -7,7 +7,8 @@ import tensorflow as tf
 # declared failures alone. Its conforming call site passes an object holding two tensors,
 # which is no container of them, so no conforming evidence remains for a specification,
 # and the reason recorded is that the only tensor evidence comes from the declared
-# failures, not that a container's form is unsupported. The conforming call precedes the guard, since a guard dominates
+# failures, not that a container's form is unsupported. `use_list_pair` is the same with
+# only the list guarded, so its declared-failure evidence is the container alone. The conforming call precedes the guard, since a guard dominates
 # every later call in the same frame.
 
 case = unittest.TestCase()
@@ -25,8 +26,18 @@ def use_pair(pair):
 
 assert use_pair(Pair()).shape == (2, 2)
 
+
+def use_list_pair(pair):
+    return tf.matmul(pair.left, pair.right)
+
+
+assert use_list_pair(Pair()).shape == (2, 2)
+
 with case.assertRaises(AttributeError):
     use_pair([tf.ones((2, 3)), tf.ones((3, 2))])
 
 with case.assertRaises(AttributeError):
     use_pair(tf.ones((2, 3)))
+
+with case.assertRaises(AttributeError):
+    use_list_pair([tf.ones((2, 3)), tf.ones((3, 2))])

@@ -15067,14 +15067,29 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	public void testInputSignatureExpectedFailureOnlyContainer() throws Exception {
 		this.setInferInputSignatures(true);
 
-		Function usePair = findFunction(this.getFunctions(), "use_pair");
+		Set<Function> functions = this.getFunctions();
+
+		Function usePair = findFunction(functions, "use_pair");
 		Parameter pair = usePair.getParameters().get(0);
 		assertFalse("A guarded site passes a tensor, so `pair` is tensor-typed.", pair.getTensorTypes().isEmpty());
 		assertTrue("Its conforming site passes an object, so nothing conforming is observed.", pair.getConformingTensorTypes().isEmpty());
-		assertNotEquals("No conforming call site passes a container.", TRUE, pair.isConformingTensorContainer());
-		assertEquals("The only tensor evidence is the declared failure's, whatever form it took.",
-				Optional.of(InferenceResult.AbsenceReason.EXPECTED_FAILURE_EVIDENCE_ONLY),
-				usePair.getInferredInputSignatureAbsenceReason());
+
+		Function useListPair = findFunction(functions, "use_list_pair");
+		assertTrue("Only the list is guarded, so `use_list_pair`'s parameter has no tensor types of its own.",
+				useListPair.getParameters().get(0).getTensorTypes() == null
+						|| useListPair.getParameters().get(0).getTensorTypes().isEmpty());
+
+		for (Function function : List.of(usePair, useListPair)) {
+			Parameter parameter = function.getParameters().get(0);
+			String name = function.getIdentifier();
+			assertEquals("A guarded site passes `" + name + "` a list of tensors, so the container arm was reachable.", TRUE,
+					parameter.isTensorContainer());
+			assertEquals("No conforming call site passes `" + name + "` a container.", FALSE, parameter.isConformingTensorContainer());
+			assertEquals("`" + name + "`'s only evidence is the declared failures', whatever form it took.",
+					Optional.of(InferenceResult.AbsenceReason.EXPECTED_FAILURE_EVIDENCE_ONLY),
+					function.getInferredInputSignatureAbsenceReason());
+		}
+
 		assertEquals("`use_pair` still converts (P1); only the specification is withheld.", P1, usePair.getPassingPrecondition());
 	}
 
