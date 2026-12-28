@@ -14705,6 +14705,50 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1338: {@code get_shape()} returns the same
+	 * {@code TensorShape} as {@code .shape}, so it is a static shape read too. Each parameter arrives with an unknown shape, and reading
+	 * the rank ({@code get_shape_ndims}), the dimension list ({@code get_shape_as_list}) or an axis ({@code get_shape_axis}) of its
+	 * {@code get_shape()} withholds the unknown-rank signature, as {@code shape_ndims}'s {@code .shape} read does. Under {@code shape=None}
+	 * each raises at trace time on TensorFlow 2.9.3, while the bare decorator traces. {@code get_shape_ranked}'s known rank satisfies the
+	 * read.
+	 */
+	@Test
+	public void testUnknownRankGetShape() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Set<Function> functions = this.getFunctions();
+
+		for (String name : List.of("shape_ndims", "get_shape_ndims", "get_shape_as_list", "get_shape_axis")) {
+			Function function = findFunction(functions, name);
+			assertTrue("`" + name + "`'s parameter arrives with an unknown shape.",
+					function.getParameters().get(0).getTensorTypes().stream().anyMatch(t -> t.getDims() == null));
+			assertTrue("`" + name + "` statically reads its unknown-rank parameter's shape.",
+					function.getHasUnresolvedStaticallyReadAxes());
+			assertEquals("`" + name + "` hybridizes bare (P1); only the signature was unwritable.", P1, function.getPassingPrecondition());
+			assertEquals("`" + name + "`'s signature is withheld.",
+					Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES),
+					function.getInferredInputSignatureAbsenceReason());
+		}
+
+		Function ranked = findFunction(functions, "get_shape_ranked");
+		assertFalse("`get_shape_ranked`'s known rank satisfies the read.", ranked.getHasUnresolvedStaticallyReadAxes());
+		assertEquals("`get_shape_ranked` hybridizes (P1).", P1, ranked.getPassingPrecondition());
+		assertEquals("`get_shape_ranked` keeps its signature.", "[tf.TensorSpec(shape=(4, 3), dtype=tf.float32)]",
+				ranked.getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
+
+		Function wildcardAxis = findFunction(functions, "get_shape_wildcard_axis");
+		assertTrue("`get_shape_wildcard_axis` reads the wildcard axis of a known rank.", wildcardAxis.getHasUnresolvedStaticallyReadAxes());
+		assertEquals("`get_shape_wildcard_axis`'s signature is withheld.",
+				Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES),
+				wildcardAxis.getInferredInputSignatureAbsenceReason());
+
+		Function knownAxis = findFunction(functions, "get_shape_known_axis");
+		assertFalse("`get_shape_known_axis` reads a concrete axis.", knownAxis.getHasUnresolvedStaticallyReadAxes());
+		assertEquals("`get_shape_known_axis` keeps its signature.", "[tf.TensorSpec(shape=(None, 3), dtype=tf.float32)]",
+				knownAxis.getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
+	}
+
+	/**
 	 * Pins the partial-rank withholding of https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1150, reduced from
 	 * tf-image's {@code _clip_random_with_bboxes}: one call passes a {@code .numpy()} array whose shape is unresolved and the others pass
 	 * rank-2 boxes, so the reduced spec is {@code shape=None}, though every call that resolved agrees on the rank. The signature is

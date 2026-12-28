@@ -92,6 +92,12 @@ class StaticShapeReadAnalysis {
 	/** The {@code shape} attribute, whose read is a static shape access. */
 	private static final String SHAPE_MEMBER_NAME = "shape";
 
+	/**
+	 * The {@code get_shape} method, which returns the same {@code TensorShape} as {@code .shape}: reading it is a static shape access too
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1338).
+	 */
+	private static final String GET_SHAPE_MEMBER_NAME = "get_shape";
+
 	/** The {@code dtype} attribute: a trace-time constant, laundering taint. */
 	private static final String DTYPE_MEMBER_NAME = "dtype";
 
@@ -254,6 +260,9 @@ class StaticShapeReadAnalysis {
 
 	/** The {@code as_list} member, whose call result keeps the receiver's shape taint (unlike {@code rank}/{@code ndims}). */
 	private static final String AS_LIST_MEMBER_NAME = "as_list";
+
+	/** The members whose shape-tainted bound method, when called, returns a value carrying the same descriptor. */
+	private static final Set<String> FORWARDING_MEMBER_NAMES = Set.of(AS_LIST_MEMBER_NAME, GET_SHAPE_MEMBER_NAME);
 
 	/** The built-in {@code len}, whose application to a shape vector raises on unknown rank (#809). */
 	private static final String LEN_BUILTIN_NAME = "len";
@@ -546,8 +555,9 @@ class StaticShapeReadAnalysis {
 						continue;
 
 					// A static `.shape` read of a parameter-derived tensor: the event of interest. The provenance is the tensor's
-					// source-parameter set; the descriptor initially covers every axis.
-					if (SHAPE_MEMBER_NAME.equals(member) && valueColored) {
+					// source-parameter set; the descriptor initially covers every axis. A `get_shape` read colors the bound method, whose
+					// call the invoke handling forwards to the call result, the shape itself.
+					if ((SHAPE_MEMBER_NAME.equals(member) || GET_SHAPE_MEMBER_NAME.equals(member)) && valueColored) {
 						AxisRead descriptor = new AxisRead(valueProvenance.get(valueNumber), null);
 
 						for (int d = 0; d < read.getNumberOfDefs(); d++)
@@ -741,8 +751,8 @@ class StaticShapeReadAnalysis {
 	/**
 	 * Handles the invoke-instruction cases that need no callee descent: laundering ({@code tf.shape}/{@code size}/{@code rank}), slice
 	 * narrowing, static {@code K.int_shape}, the rank-only {@code K.ndim}, the sink tests ({@code tf.reshape}/{@code tf.range} targets;
-	 * {@code add_weight}), the {@code as_list()} call-result forwarding, and the rank-sensitive {@code len} sink (#809). Returns true iff
-	 * the invoke was fully handled here.
+	 * {@code add_weight}), the {@code as_list()} and {@code get_shape()} call-result forwarding, and the rank-sensitive {@code len} sink
+	 * (#809). Returns true iff the invoke was fully handled here.
 	 */
 	private boolean handleInvoke(CGNode node, PythonInvokeInstruction invoke, DefUse defUse, int valueNumber, boolean valueColored,
 			Map<Integer, Set<Integer>> valueProvenance, Map<Integer, AxisRead> shapeDescriptors, Deque<Integer> worklist,
@@ -772,10 +782,11 @@ class StaticShapeReadAnalysis {
 			return true;
 
 		// Calling a shape-tainted `as_list` bound method: the result is the dimension list itself, inheriting the receiver's
-		// descriptor for per-axis consumption downstream (the rank-only requirement was recorded at the member read).
+		// descriptor for per-axis consumption downstream (the rank-only requirement was recorded at the member read). Calling a
+		// shape-tainted `get_shape` bound method returns the shape, which inherits the tensor's descriptor as `.shape` does (#1338).
 		if (!valueColored && invoke.getUse(0) == valueNumber && shapeDescriptors.containsKey(valueNumber)
 				&& defUse.getDef(valueNumber) instanceof PythonPropertyRead calleeRead
-				&& AS_LIST_MEMBER_NAME.equals(Util.resolveStringConstant(node, calleeRead.getMemberRef(), this.pointerAnalysis))) {
+				&& FORWARDING_MEMBER_NAMES.contains(Util.resolveStringConstant(node, calleeRead.getMemberRef(), this.pointerAnalysis))) {
 			for (int d = 0; d < invoke.getNumberOfDefs(); d++)
 				colorShape(invoke.getDef(d), shapeDescriptors.get(valueNumber), valueProvenance, shapeDescriptors, worklist);
 
