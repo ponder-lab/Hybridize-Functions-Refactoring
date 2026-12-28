@@ -15202,8 +15202,10 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	/**
 	 * Pins the dict-valued tensor parameter, the multi-input Keras shape and the form deep_recommenders' estimator rankers take as
 	 * {@code call(self, features)}. A dict of tensors classifies as a container, the nested reduction models only positionally-indexed
-	 * sequences, so the form is reported unsupported and the function hybridizes bare at P1 with no specification. That is the desired
-	 * answer rather than a defect being recorded: a dict is not one {@code TensorSpec}, and TensorFlow enforces the declared structure.
+	 * sequences, so the form is reported unsupported and the function hybridizes bare at P1 with no specification. That is a limitation of
+	 * the reduction, not a property of the API: an {@code input_signature} accepts a dict of {@code TensorSpec}s and enforces its keys, so
+	 * a specification is expressible here and the decline is a lost optimization
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/905). The pin records today's behavior, not a desired one.
 	 * <p>
 	 * The population had no fixture at all until now, which is why widening the container gate to every container in
 	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/pull/890 could leave a green suite. Worth being exact about what that
