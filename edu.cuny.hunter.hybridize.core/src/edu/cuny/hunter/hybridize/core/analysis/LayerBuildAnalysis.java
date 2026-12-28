@@ -255,6 +255,18 @@ class LayerBuildAnalysis {
 	 * @param objects The sublayers' objects by the node allocating them.
 	 * @param parents The parents of each sublayer, by the node allocating it.
 	 */
+	/**
+	 * Where an object is allocated: the allocating node, standing for the function's own contexts as one, and the allocation site within
+	 * it. Two sites of one node are two allocators (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1375), and one
+	 * site reached in several of the function's contexts is one
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1371).
+	 *
+	 * @param node The allocating node.
+	 * @param site The allocation site in {@code node}.
+	 */
+	private record Allocator(CGNode node, NewSiteReference site) {
+	}
+
 	private record Sublayers(Map<CGNode, Set<InstanceKey>> objects, Map<CGNode, Set<CGNode>> parents) {
 	}
 
@@ -893,14 +905,15 @@ class LayerBuildAnalysis {
 	/**
 	 * True iff {@code callee}, a call's callee value, calls the same layer on every trace: the engine allocates at most one object it may
 	 * be over {@code contexts} ({@link #getContexts(CGNode, Set, Map)}), a layer or another, such as a bound method of an object holding
-	 * one, told apart by allocating node, and not several, or it is read by a fixed selection ({@link #isReadFixedly(CGNode, int)}), or it
-	 * merges several at a phi whose choosing branches are fixed ({@link #varies(CGNode, ISSABasicBlock, IR)}) and each of whose operands is
-	 * selected fixedly in turn, or it reads a field only set up ({@link #readsSetUpField(CGNode, int)}), or, in the function itself, a
-	 * variable that the function enclosing it binds once ({@link #readsEnclosingBinding(CGNode, int)}). A value that may be several layers
-	 * and that no phi selects, such as an element holding several, or a field another method rebinds, has no selecting value the engine
-	 * shows fixed, so it isn't. A single layer called through a local alias is the same value and is. The objects are read over every
-	 * context because the engine may cut, per context, the arm a guard rules out: {@code (self.a if flag else self.b)(x)} with {@code flag}
-	 * constant at each call is one layer in each context but two across them, and goes to the check of its phi's branch.
+	 * one, told apart by allocating node and allocation site, and not several, or it is read by a fixed selection
+	 * ({@link #isReadFixedly(CGNode, int)}), or it merges several at a phi whose choosing branches are fixed
+	 * ({@link #varies(CGNode, ISSABasicBlock, IR)}) and each of whose operands is selected fixedly in turn, or it reads a field only set up
+	 * ({@link #readsSetUpField(CGNode, int)}), or, in the function itself, a variable that the function enclosing it binds once
+	 * ({@link #readsEnclosingBinding(CGNode, int)}). A value that may be several layers and that no phi selects, such as an element holding
+	 * several, or a field another method rebinds, has no selecting value the engine shows fixed, so it isn't. A single layer called through
+	 * a local alias is the same value and is. The objects are read over every context because the engine may cut, per context, the arm a
+	 * guard rules out: {@code (self.a if flag else self.b)(x)} with {@code flag} constant at each call is one layer in each context but two
+	 * across them, and goes to the check of its phi's branch.
 	 *
 	 * @param node The node of {@code callee}.
 	 * @param contexts The nodes whose objects for {@code callee} are read, {@code node} among them.
@@ -917,7 +930,7 @@ class LayerBuildAnalysis {
 		if (!seen.add(callee))
 			return true;
 
-		Set<CGNode> allocators = new HashSet<>();
+		Set<Allocator> allocators = new HashSet<>();
 		boolean several = false;
 
 		// Every object the callee may be, not only a layer: the call reaches `add_weight`, so a bound method of a plain object holding a
@@ -935,8 +948,8 @@ class LayerBuildAnalysis {
 			}
 
 			// An object the function itself allocates, such as a function it defines, is allocated afresh by each trace, whichever context
-			// allocates it, so the contexts count as one allocator.
-			allocators.add(contexts.contains(site.getNode()) ? node : site.getNode());
+			// allocates it, so the contexts count as one allocator. Two sites of one node are two allocators (#1375).
+			allocators.add(new Allocator(contexts.contains(site.getNode()) ? node : site.getNode(), site.getSite()));
 			several |= this.mayBeSeveral(instanceKey);
 		}
 
