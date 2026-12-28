@@ -2307,6 +2307,9 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertTrue("Fixture function `f` should be hybrid pre-refactoring.", f.isHybrid());
 		assertEquals("Fixture function `f` should select `RECONFIGURE` after analysis.", singleton(RECONFIGURE), f.getTransformations());
 		assertEquals("`RECONFIGURE` selection should set the P4 passing precondition.", P4, f.getPassingPrecondition());
+		assertNarrates(f, "This hybrid function likely has a tensor parameter.",
+				"This hybrid function likely does not have a primitive parameter.",
+				"This hybrid function does not have Python side-effects.", "This hybrid function is not recursive.");
 
 		// Apply the `TextEdit`s directly to the function's in-memory document, mirroring `helperAssertInputSignatureEmission` (the
 		// `ResourceStub`-backed `IFile` can't be resolved to a URI by `TextFileBufferManager`; tracked at #359).
@@ -2430,6 +2433,9 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertTrue("Fixture function `f` should be hybrid.", f.isHybrid());
 		assertEquals("A broader supplied signature is narrowed.", singleton(RECONFIGURE), f.getTransformations());
 		assertEquals("Narrowing sets the P5 passing precondition.", P5, f.getPassingPrecondition());
+		assertNarrates(f, "This hybrid function likely has a tensor parameter.",
+				"This hybrid function likely does not have a primitive parameter.",
+				"This hybrid function does not have Python side-effects.", "This hybrid function is not recursive.");
 
 		IDocument doc = f.getContainingDocument();
 		List<TextEdit> edits = new ArrayList<>(f.transform());
@@ -20680,8 +20686,24 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 				function.getInferredInputSignature().orElseThrow().singleTypes());
 		assertEquals("`" + function + "` is reconfigured.", Collections.singleton(RECONFIGURE), function.getTransformations());
 		assertEquals("`" + function + "` passes P4.", P4, function.getPassingPrecondition());
+		assertNarrates(function, "This hybrid function does not have Python side-effects.", "This hybrid function is not recursive.");
 		assertNull("`" + function + "` does not fail with IS_SAVED_MODEL_SIGNATURE.",
 				function.getEntryMatchingFailure(PreconditionFailure.IS_SAVED_MODEL_SIGNATURE));
+	}
+
+	/**
+	 * Asserts that the given function's status narrates each of the given conditions with an INFO, as every passing precondition narrates
+	 * the conditions it checks (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1033).
+	 *
+	 * @param function The function.
+	 * @param messages The INFO messages narrating its conditions.
+	 */
+	private static void assertNarrates(Function function, String... messages) {
+		Set<String> narrated = Arrays.stream(function.getStatus().getEntries()).filter(RefactoringStatusEntry::isInfo)
+				.map(RefactoringStatusEntry::getMessage).collect(toSet());
+
+		for (String message : messages)
+			assertTrue("`" + function + "` narrates \"" + message + "\"", narrated.contains(message));
 	}
 
 	/**

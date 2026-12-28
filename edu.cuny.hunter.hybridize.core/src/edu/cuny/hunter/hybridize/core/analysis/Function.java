@@ -2213,6 +2213,7 @@ public class Function {
 
 						if (canReconfigure && !this.getHybridizationParameters().hasInputSignatureParam()) {
 							// Add path: no existing `input_signature`.
+							this.narrateReconfigurationConditions();
 							this.addTransformation(RECONFIGURE);
 							this.setPassingPrecondition(P4);
 						} else if (canReconfigure && this.getHybridizationParameters().getSuppliedInputSignature().isPresent()
@@ -2504,6 +2505,8 @@ public class Function {
 			// Python scalars may be specified as scalar tensors (issue 1352). Only P2 is admitted: under P3 and P6 a parameter is
 			// tensor-typed, and a tensor parameter's specification is not what the issue changes.
 			if (precondition == P2 && this.addsSavedModelSignature()) {
+				// The P2 path already narrated its side-effect condition; the add path checks recursion besides (#1033).
+				this.addInfo("This hybrid function is not recursive.");
 				this.addTransformation(RECONFIGURE);
 				this.setPassingPrecondition(P4);
 			} else
@@ -3691,8 +3694,20 @@ public class Function {
 			return;
 		}
 
+		this.narrateReconfigurationConditions();
 		this.addTransformation(RECONFIGURE);
 		this.setPassingPrecondition(P5);
+	}
+
+	/**
+	 * Narrates the conditions a hybrid function with a tensor parameter satisfies when its decorator is reconfigured (P4's add path or P5's
+	 * narrowing), as every other passing precondition narrates its own: no primitive parameter, no Python side-effects, and no recursion
+	 * (#1033). The tensor parameter is narrated where it is established.
+	 */
+	private void narrateReconfigurationConditions() {
+		this.addInfo("This hybrid function likely does not have a primitive parameter.");
+		this.addInfo("This hybrid function does not have Python side-effects.");
+		this.addInfo("This hybrid function is not recursive.");
 	}
 
 	/**
