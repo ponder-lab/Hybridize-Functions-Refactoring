@@ -16489,6 +16489,31 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1092: a method called through an instance is reached
+	 * through the instance-method trampoline Ariadne interposes to bind its receiver, which doesn't report itself synthetic. The coverage
+	 * walk hops through it as it does through a synthetic caller, so {@code Masker.trim_this}, called only from the hybridized
+	 * {@code outer}, is covered like {@code plain}. {@code Uncovered.trim_this} is also called at module level, an uncovered path, so it
+	 * keeps P1.
+	 */
+	@Test
+	public void testCoveredCallersThroughInstance() throws Exception {
+		Set<Function> functions = this.getFunctions();
+
+		for (String name : List.of("plain", "Masker.trim_this")) {
+			Function function = findFunction(functions, name);
+			assertEquals("`" + name + "`'s only caller is the hybridized `outer`, so it is covered.", Boolean.TRUE,
+					function.getCallerCovered());
+			assertNotNull("`" + name + "` fails with HAS_COVERED_CALLERS.",
+					function.getStatus().getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_COVERED_CALLERS.getCode()));
+		}
+
+		Function uncovered = findFunction(functions, "Uncovered.trim_this");
+		assertEquals("`Uncovered.trim_this` is also called at module level, an uncovered path.", Boolean.FALSE,
+				uncovered.getCallerCovered());
+		assertEquals("`Uncovered.trim_this` still hybridizes (P1).", P1, uncovered.getPassingPrecondition());
+	}
+
+	/**
 	 * Pins the measurement phase for de-hybridizing covered hybrid functions
 	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/827), mirroring the staging the conversion side went through
 	 * before its blocking promotion: a hybrid function whose every known caller is itself hybrid carries a redundant decorator on every

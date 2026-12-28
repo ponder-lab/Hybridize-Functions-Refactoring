@@ -12,6 +12,7 @@ import java.util.Set;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.ILog;
 
+import com.ibm.wala.cast.python.ipa.summaries.PythonInstanceMethodTrampoline;
 import com.ibm.wala.ipa.callgraph.CGNode;
 import com.ibm.wala.ipa.callgraph.CallGraph;
 import com.ibm.wala.types.MethodReference;
@@ -128,7 +129,10 @@ class CallerCoverageAnalysis {
 					continue;
 				}
 
-				if (!predecessor.getMethod().isSynthetic())
+				// A method called through an instance is reached through the instance-method trampoline the engine interposes to bind its
+				// receiver, which doesn't report itself synthetic, so it is recognized by its type and hopped through too (#1092).
+				if (!predecessor.getMethod().isSynthetic()
+						&& !(predecessor.getMethod().getDeclaringClass() instanceof PythonInstanceMethodTrampoline))
 					// A non-synthetic unknown caller: module-level code or a library frame. Blocks.
 					return null;
 
