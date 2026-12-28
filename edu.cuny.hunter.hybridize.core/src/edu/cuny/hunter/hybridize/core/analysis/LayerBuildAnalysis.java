@@ -255,6 +255,9 @@ class LayerBuildAnalysis {
 	 * @param objects The sublayers' objects by the node allocating them.
 	 * @param parents The parents of each sublayer, by the node allocating it.
 	 */
+	private record Sublayers(Map<CGNode, Set<InstanceKey>> objects, Map<CGNode, Set<CGNode>> parents) {
+	}
+
 	/**
 	 * Where an object is allocated: the allocating node, standing for the function's own contexts as one, and the allocation site within
 	 * it. Two sites of one node are two allocators (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1375), and one
@@ -265,9 +268,6 @@ class LayerBuildAnalysis {
 	 * @param site The allocation site in {@code node}.
 	 */
 	private record Allocator(CGNode node, NewSiteReference site) {
-	}
-
-	private record Sublayers(Map<CGNode, Set<InstanceKey>> objects, Map<CGNode, Set<CGNode>> parents) {
 	}
 
 	private static final ILog LOG = getLog(LayerBuildAnalysis.class);
