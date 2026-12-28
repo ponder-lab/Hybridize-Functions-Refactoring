@@ -4,7 +4,7 @@
 # tensor computation, for a human accuracy pass. A barren flag on a function that actually
 # performs a tensor op is a false positive (issue 709); this surfaces the set to review.
 #
-# Runs the headless evaluator (run-headless-evaluator.sh, its sibling) with
+# Runs the headless evaluator (run-headless-evaluator.sh, in the parent directory) with
 # alwaysCheckTensorComputation on, so functions.csv's `tensor computation` column is
 # populated for every function rather than only the P1/P6 candidates the transformation
 # consults. It then lists the functions that have a tensor parameter yet perform no tensor
@@ -36,7 +36,7 @@ mkdir -p "$OUTDIR"
 	PERFORM_ANALYSIS=true CHECK_TENSOR_COMPUTATION=true \
 	FOLLOW_TYPE_HINTS=true SPECULATIVE=true TEST_ENTRYPOINTS=true \
 	${PROJECTS+PROJECTS="$PROJECTS"} \
-	"$HERE/run-headless-evaluator.sh" )
+	"$HERE/../run-headless-evaluator.sh" )
 
 python3 - "$OUTDIR/functions.csv" <<'PY'
 import csv, sys
