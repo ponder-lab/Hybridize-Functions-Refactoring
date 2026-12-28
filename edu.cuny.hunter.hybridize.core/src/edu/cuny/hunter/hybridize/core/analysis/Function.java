@@ -7548,8 +7548,11 @@ public class Function {
 			// the conforming callers pass may still be a container, whose element structure classification surfaced for exactly this case,
 			// so the container branch below runs first and only its failure reports the exclusion (#888).
 			// A parameter classified as a tensor from its type hint alone, in a function with no call-graph node, has no tensor types at
-			// all, so it has no evidence to exclude and falls through to the no-evidence disposition below (#984).
-			boolean expectedFailureEvidenceOnly = contexts.isEmpty() && param.getTensorTypes() != null && !param.getTensorTypes().isEmpty();
+			// all, so it has no evidence to exclude and falls through to the no-evidence disposition below (#984). A container that only
+			// expected-failure calls pass is such evidence too, though it carries no tensor types of its own (#978).
+			boolean expectedFailureEvidenceOnly = contexts.isEmpty()
+					&& ((param.getTensorTypes() != null && !param.getTensorTypes().isEmpty())
+							|| TRUE.equals(param.isTensorContainer()) && FALSE.equals(param.isConformingTensorContainer()));
 
 			// A container's element evidence outranks the parameter's own typing, and does so however much of the latter there is. A tuple
 			// of tensors reaching a parameter is reported as the union of its elements' types, so the flat typing here is those very
@@ -7600,7 +7603,10 @@ public class Function {
 				 */
 				AbsenceReason reason;
 
-				if (param.isTensorContainer() != null && param.isTensorContainer()) {
+				// The container arm is chosen by a conforming call's container, as `unmodeledContainer` above is. A container that only a
+				// call the tests declare must fail passes is evidence of what the function rejects, so it names no form here, and such a
+				// parameter falls through to the expected-failure arm (#978).
+				if (TRUE.equals(param.isConformingTensorContainer())) {
 					// The sequence reduction (#781): a list or tuple of tensors with a modeled element structure reduces each element
 					// position independently through `inferSpec`, and the parameter contributes a nested entry rather than blocking.
 					if (param.getContainerElementTypes() != null) {
@@ -7639,10 +7645,12 @@ public class Function {
 					// single spec admits.
 					continue;
 				} else if (expectedFailureEvidenceOnly) {
-					// Tensor-typed, but only by calls the tests declare must fail, and the conforming callers passed no container either.
-					// Nothing a specification may be derived from is left, so the function is hybridized with a bare decorator.
+					// Tensor-typed, or passed a container of tensors, but only by calls the tests declare must fail, and the conforming
+					// callers passed no container either. Nothing a specification may be derived from is left, so the function is
+					// hybridized with a bare decorator.
 					this.addInfo(INPUT_SIGNATURE_INFERENCE,
-							"Every tensor type observed for parameter `" + param.getName() + "` of `" + this + "` comes from a call site "
+							"Every tensor or container of tensors observed for parameter `" + param.getName() + "` of `" + this
+									+ "` comes from a call site "
 									+ "the tests declare must fail, so it describes an input the function rejects rather than one it "
 									+ "accepts, and the conforming call sites carry no container evidence in its place; input-signature "
 									+ "inference is dropped and the function is hybridized with a bare decorator.");
