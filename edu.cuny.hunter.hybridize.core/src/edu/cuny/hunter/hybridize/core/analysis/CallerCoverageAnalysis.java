@@ -30,11 +30,11 @@ import com.ibm.wala.types.MethodReference;
  * (no call-graph node, an unresolvable predecessor, a synthetic predecessor with no real caller behind it, a library or module-level
  * caller) blocks coverage rather than granting it.
  * <p>
- * Predecessor classification hops through Ariadne's synthesized trampolines (a method's immediate predecessors bind {@code self} rather
- * than being user code); a synthetic hop that reaches no known function blocks, which also handles the synthetic root. Coverage is only as
- * sound as call-site enumeration: a function value that escapes to library code (a dataset mapper, a callback) may be invoked on paths the
- * graph never sees, which is why this analysis feeds an advisory and a measurement column, not a precondition failure (the two-phase plan
- * on the issue).
+ * Predecessor classification hops through Ariadne's synthesized trampolines, the instance-method trampoline included (a method's immediate
+ * predecessors bind {@code self} rather than being user code); a synthetic hop that reaches no known function blocks, which also handles
+ * the synthetic root. Coverage is only as sound as call-site enumeration: a function value that escapes to library code (a dataset mapper,
+ * a callback) may be invoked on paths the graph never sees, which is why this analysis feeds an advisory and a measurement column, not a
+ * precondition failure (the two-phase plan on the issue).
  */
 class CallerCoverageAnalysis {
 
@@ -94,9 +94,9 @@ class CallerCoverageAnalysis {
 	}
 
 	/**
-	 * The known user-function callers of {@code function}, hopping through synthetic trampolines, or {@code null} when any predecessor
-	 * cannot be resolved to a known function (a module-level or library caller, a synthetic with no real caller behind it, or no call-graph
-	 * node at all), the blocking direction.
+	 * The known user-function callers of {@code function}, hopping through synthetic trampolines and the instance-method trampoline, or
+	 * {@code null} when any predecessor cannot be resolved to a known function (a module-level or library caller, a synthetic with no real
+	 * caller behind it, or no call-graph node at all), the blocking direction.
 	 */
 	private static Set<Function> callersOf(Function function, CallGraph callGraph, Map<MethodReference, Function> functionsByReference) {
 		MethodReference reference;
