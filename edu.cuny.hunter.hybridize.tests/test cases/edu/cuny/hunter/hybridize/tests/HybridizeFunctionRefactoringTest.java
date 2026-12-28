@@ -21909,6 +21909,24 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1375: {@code Nested.call} chooses between two functions it
+	 * defines, each calling a different layer, on {@code flag}, a parameter passed both {@code False} and {@code True}. Both functions are
+	 * allocated in {@code Nested.call}'s own node, at two sites, so its callee may be two layers; measured on TensorFlow 2.9.3, decorating
+	 * it raises "tf.function only supports singleton tf.Variables created on the first call" once a retrace takes the other layer, and it
+	 * is refused for a first call on a retrace. {@code Configured.call} makes the same choice on a module constant, which the engine shows
+	 * fixed; measured on TensorFlow 2.9.3, decorated, it retraces without error, and it isn't refused. Nor is {@code Indexed.call}, which
+	 * calls each of two layers, allocated at two sites of one node, by constant index in a fixed order: measured on TensorFlow 2.9.3,
+	 * decorated, it retraces without error.
+	 */
+	@Test
+	public void testMayBuildLayersNestedChosenLayer() throws Exception {
+		Set<Function> functions = this.getFunctions();
+		assertMayBuildLayers(functions, "Nested.call", true, false, FIRST_CALL_ON_RETRACE);
+		assertMayBuildLayers(functions, "Configured.call", true, false, null);
+		assertMayBuildLayers(functions, "Indexed.call", true, false, null);
+	}
+
+	/**
 	 * Tests https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1224 with a layer chosen at construction:
 	 * {@code Embedded.__init__} sets {@code self.embedding} in either arm of {@code if weights is not None}, and {@code Embedded.call}
 	 * calls it. The field may hold either {@code Embedding}, but only {@code __init__} writes it, so each instance holds one from its
