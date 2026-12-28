@@ -15055,6 +15055,30 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Pins https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/978: a container that reaches a parameter only at a call
+	 * the tests declare must fail doesn't name the absence. One guarded site passes {@code use_pair} a list of two tensors and another a
+	 * bare tensor, so the parameter is tensor-typed by declared failures alone, and its conforming site passes an object holding two
+	 * tensors, which is no container of them. With nothing conforming to reduce, the signature is withheld because its only tensor evidence
+	 * comes from the declared failure, not because a container form is unsupported, since no conforming caller passes a container at all.
+	 * The guarded call raises {@code AttributeError} eagerly and under a bare decorator alike on the pinned TF 2.9.3 at both guarded sites,
+	 * so the conversion stands.
+	 */
+	@Test
+	public void testInputSignatureExpectedFailureOnlyContainer() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Function usePair = findFunction(this.getFunctions(), "use_pair");
+		Parameter pair = usePair.getParameters().get(0);
+		assertFalse("A guarded site passes a tensor, so `pair` is tensor-typed.", pair.getTensorTypes().isEmpty());
+		assertTrue("Its conforming site passes an object, so nothing conforming is observed.", pair.getConformingTensorTypes().isEmpty());
+		assertNotEquals("No conforming call site passes a container.", TRUE, pair.isConformingTensorContainer());
+		assertEquals("The only tensor evidence is the declared failure's, whatever form it took.",
+				Optional.of(InferenceResult.AbsenceReason.EXPECTED_FAILURE_EVIDENCE_ONLY),
+				usePair.getInferredInputSignatureAbsenceReason());
+		assertEquals("`use_pair` still converts (P1); only the specification is withheld.", P1, usePair.getPassingPrecondition());
+	}
+
+	/**
 	 * Pins the Keras symbolic-argument decline of https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/887, reducing
 	 * TensorFlow2.0-Examples' YOLOv3: a function factored out of Keras Functional model construction is called with the symbolic input, and
 	 * {@code tf.function} is one of the APIs a {@code KerasTensor} refuses, so the decorator raises a {@code TypeError} on the first call,

@@ -7600,7 +7600,10 @@ public class Function {
 				 */
 				AbsenceReason reason;
 
-				if (param.isTensorContainer() != null && param.isTensorContainer()) {
+				// The container arm is chosen by a conforming call's container, as `unmodeledContainer` above is. A container that only a
+				// call the tests declare must fail passes is evidence of what the function rejects, so it names no form here, and such a
+				// parameter falls through to the expected-failure arm (#978).
+				if (TRUE.equals(param.isConformingTensorContainer())) {
 					// The sequence reduction (#781): a list or tuple of tensors with a modeled element structure reduces each element
 					// position independently through `inferSpec`, and the parameter contributes a nested entry rather than blocking.
 					if (param.getContainerElementTypes() != null) {
