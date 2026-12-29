@@ -14943,6 +14943,10 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * A keyword naming a positional-only parameter lands in the rest-keyword parameter
 	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1397). The parser drops the {@code /} marker, so the call
 	 * site's {@code a=} reads like a keyword {@code a} takes; any {@code /} in the header withholds instead.
+	 * <p>
+	 * Today the analysis builds no call-graph node for a function with positional-only parameters, so these are withheld before the header
+	 * is read, and the guard is not yet what withholds them. The pin below fails once the analysis models them, which is when this test
+	 * should be strengthened to fail without the guard.
 	 */
 	@Test
 	public void testVariableKeywordParameterPositionalOnly() throws Exception {
@@ -14950,9 +14954,16 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 		Set<Function> functions = this.getFunctions();
 
+		Function neighbour = findFunction(functions, "neighbour");
+		assertNotNull("A plain neighbour is analyzed, so only the `/` functions are dropped.", neighbour.getHasTensorParameter());
+		assertFalse("And its call sites are examined.", neighbour.mayReceiveVariableKeywordArgument());
+
 		for (String name : List.of("positional_only", "positional_only_unreached")) {
 			Function function = findFunction(functions, name);
 
+			// TODO: Strengthen to fail without the header guard once the analysis models positional-only parameters
+			// (https://github.com/wala/ML/issues/1580).
+			assertNull("`" + name + "` has no call-graph node today.", function.getHasTensorParameter());
 			assertTrue("`" + name + "` may receive a keyword in its rest-keyword slot.", function.mayReceiveVariableKeywordArgument());
 			assertTrue("So no signature is written for `" + name + "`, with status " + function.getStatus() + ".",
 					function.getInferredInputSignature().isEmpty());

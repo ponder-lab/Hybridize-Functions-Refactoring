@@ -7182,7 +7182,8 @@ public class Function {
 	 * Returns whether this function's header may declare positional-only parameters, that is, whether it contains a {@code /}. The parser
 	 * accepts the marker but keeps no trace of it, so a parameter before it reads like one a keyword can name, while at run time a keyword
 	 * of that name lands in the rest-keyword parameter. Any {@code /} between the function's name and its body counts, including one in a
-	 * default value, an annotation or a comment, which can only over-withhold.
+	 * default value, an annotation or a comment, which can only over-withhold. The analysis builds no call-graph node for such a function
+	 * today (https://github.com/wala/ML/issues/1580), so this guard takes over once it does.
 	 *
 	 * @return {@code true} if the header contains a {@code /} or can't be read.
 	 */

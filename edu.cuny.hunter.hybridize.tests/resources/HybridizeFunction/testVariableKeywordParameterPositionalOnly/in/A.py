@@ -13,5 +13,11 @@ def positional_only_unreached(x, /, **kwargs):
     return tf.matmul(x, x)
 
 
+# A plain neighbour, analyzed as usual: the `/` drops only its own function, not the file.
+def neighbour(x, **kwargs):
+    return tf.matmul(x, x)
+
+
 positional_only(tf.ones((2, 2)), a=tf.ones((2, 2)))
 positional_only_unreached(tf.ones((2, 2)))
+neighbour(tf.ones((2, 2)))
