@@ -11,6 +11,7 @@ import org.eclipse.core.commands.ExecutionException;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IResource;
 import org.eclipse.core.runtime.CoreException;
+import org.eclipse.jface.dialogs.MessageDialog;
 import org.eclipse.jface.text.ITextSelection;
 import org.eclipse.jface.viewers.ISelection;
 import org.eclipse.ui.IEditorPart;
@@ -26,13 +27,22 @@ import edu.cuny.hunter.hybridize.core.analysis.FunctionDefinition;
  */
 public class HybridizeFunctionEditorHandler extends AbstractHandler {
 
+	/**
+	 * The PyDev project nature, which the explorer's selection condition in {@code plugin.xml} also tests.
+	 */
+	private static final String PYTHON_NATURE = "org.python.pydev.pythonNature";
+
 	@Override
 	public Object execute(ExecutionEvent event) throws ExecutionException {
 		IEditorPart editor = HandlerUtil.getActiveEditorChecked(event);
 		IFile file = editor.getEditorInput().getAdapter(IFile.class);
 
-		if (file == null)
-			throw new ExecutionException("The editor's input is not a workspace file: " + editor.getEditorInput() + ".");
+		// The analysis reads a PyDev project's metadata, so a file outside one has nothing to refactor; say so rather than fail.
+		if (file == null || !hasPythonNature(file)) {
+			MessageDialog.openInformation(HandlerUtil.getActiveShellChecked(event), "Hybridize function",
+					"Only a Python file in a PyDev project can be hybridized.");
+			return null;
+		}
 
 		// The functions are read from the file as saved, so unsaved edits would put the selected lines out of step with them.
 		if (editor.isDirty() && (!IDE.saveAllEditors(new IResource[] { file }, true) || editor.isDirty()))
@@ -57,5 +67,20 @@ public class HybridizeFunctionEditorHandler extends AbstractHandler {
 
 		HybridizeFunctionHandler.startRefactoring(functions, event);
 		return null;
+	}
+
+	/**
+	 * Returns whether the given file's project has the PyDev nature, as the explorer's selection condition requires.
+	 *
+	 * @param file The file to check.
+	 * @return {@code true} if the file's project is an open PyDev project.
+	 * @throws ExecutionException If the project's natures can't be read.
+	 */
+	private static boolean hasPythonNature(IFile file) throws ExecutionException {
+		try {
+			return file.getProject().isOpen() && file.getProject().hasNature(PYTHON_NATURE);
+		} catch (CoreException e) {
+			throw new ExecutionException("Unable to read the natures of " + file.getProject() + ".", e);
+		}
 	}
 }
