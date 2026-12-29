@@ -68,28 +68,7 @@
     <menuContribution locationURI="popup:org.eclipse.ui.popup.any?after=additions">
       <command commandId="edu.cuny.hunter.hybridize.function.command" label="%HybridizeFunctionLabel" style="push">
         <visibleWhen>
-          <reference definitionId="edu.cuny.hunter.hybridize.ui.definitions.actionSet" />
-        </visibleWhen>
-      </command>
-    </menuContribution>
-    <menuContribution locationURI="popup:org.python.pydev.ui.actions.menu?after=pydev">
-      <command commandId="edu.cuny.hunter.hybridize.function.command" label="%HybridizeFunctionLabel" style="push">
-        <visibleWhen>
-          <reference definitionId="edu.cuny.hunter.hybridize.ui.definitions.actionSet" />
-        </visibleWhen>
-      </command>
-    </menuContribution>
-    <menuContribution locationURI="menu:org.python.pydev.refactoring.refactoringMenu?after=pepticRefactoringGroup">
-      <command commandId="edu.cuny.hunter.hybridize.function.command" label="%HybridizeFunctionLabel" style="push">
-        <visibleWhen>
-          <reference definitionId="edu.cuny.hunter.hybridize.ui.definitions.pythonEditor" />
-        </visibleWhen>
-      </command>
-    </menuContribution>
-    <menuContribution locationURI="popup:org.python.pydev.editor.refactoring?after=pepticRefactoringGroup">
-      <command commandId="edu.cuny.hunter.hybridize.function.command" label="%HybridizeFunctionLabel" style="push">
-        <visibleWhen>
-          <reference definitionId="edu.cuny.hunter.hybridize.ui.definitions.pythonEditor" />
+          <reference definitionId="edu.cuny.hunter.hybridize.ui.definitions.available" />
         </visibleWhen>
       </command>
     </menuContribution>
