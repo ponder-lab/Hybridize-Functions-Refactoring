@@ -66,11 +66,13 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -134,6 +136,10 @@ import org.python.pydev.core.docutils.PySelection;
 import org.python.pydev.core.preferences.InterpreterGeneralPreferences;
 import org.python.pydev.core.proposals.CompletionProposalFactory;
 import org.python.pydev.editor.codecompletion.proposals.DefaultCompletionProposalFactory;
+import org.python.pydev.navigator.elements.PythonFile;
+import org.python.pydev.navigator.elements.PythonNode;
+import org.python.pydev.navigator.elements.PythonProjectSourceFolder;
+import org.python.pydev.outline.ParsedItem;
 import org.python.pydev.parser.PyParser;
 import org.python.pydev.parser.PyParser.ParserInfo;
 import org.python.pydev.parser.jython.ParseException;
@@ -143,6 +149,8 @@ import org.python.pydev.parser.jython.ast.FunctionDef;
 import org.python.pydev.parser.jython.ast.decoratorsType;
 import org.python.pydev.parser.jython.ast.exprType;
 import org.python.pydev.parser.visitors.NodeUtils;
+import org.python.pydev.parser.visitors.scope.ASTEntryWithChildren;
+import org.python.pydev.parser.visitors.scope.OutlineCreatorVisitor;
 import org.python.pydev.plugin.FileStub2;
 import org.python.pydev.plugin.PydevPlugin;
 import org.python.pydev.plugin.PydevTestUtils;
@@ -154,6 +162,7 @@ import org.python.pydev.shared_core.preferences.InMemoryEclipsePreferences;
 import org.python.pydev.shared_core.resource_stubs.FolderStub;
 import org.python.pydev.shared_core.string.CoreTextSelection;
 import org.python.pydev.shared_core.string.StringUtils;
+import org.python.pydev.shared_ui.outline.IParsedItem;
 import org.python.pydev.ui.BundleInfoStub;
 
 import com.ibm.wala.cast.python.ml.client.PythonTensorAnalysisEngine;
@@ -23152,6 +23161,109 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 						.map(d -> NodeUtils.getRepresentationString(d.getFunctionDef())).collect(toSet()));
 
 		assertEquals(Set.of("add_one"), names);
+	}
+
+	/**
+	 * Test for https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1414. A Python editor's selected lines name the
+	 * innermost function enclosing them, its decorators included; otherwise the functions they overlap; otherwise, when they touch no
+	 * function, every function in the file, which for a file with none is none.
+	 */
+	@Test
+	public void testEditorSelection() throws Exception {
+		Path a = getAbsolutePath(this.getInputTestFileName("A"));
+
+		Map<List<Integer>, Set<String>> selected = this.inProject(Map.of("A.py", a, "B.py", a.resolveSibling("B.py")), project -> {
+			IFile file = project.getFile("A.py");
+			Map<List<Integer>, Set<String>> ret = new HashMap<>();
+
+			// A file with no functions names none, wherever the selection is.
+			ret.put(List.of(), edu.cuny.hunter.hybridize.core.utils.Util.getFunctionDefinitions(project.getFile("B.py"), 1, 1).stream()
+					.map(d -> NodeUtils.getRepresentationString(d.getFunctionDef())).collect(toSet()));
+
+			for (List<Integer> lines : List.of(List.of(5, 5), List.of(8, 8), List.of(11, 11), List.of(12, 12), List.of(4, 9),
+					List.of(17, 18), List.of(16, 16), List.of(21, 21)))
+				ret.put(lines, edu.cuny.hunter.hybridize.core.utils.Util.getFunctionDefinitions(file, lines.get(0), lines.get(1)).stream()
+						.map(d -> NodeUtils.getRepresentationString(d.getFunctionDef())).collect(toSet()));
+
+			return ret;
+		});
+
+		Set<String> all = Set.of("first", "second", "inner", "method");
+
+		assertEquals("A line in a function's body names that function.", Set.of("first"), selected.get(List.of(5, 5)));
+		assertEquals("A decorator's line names the function it decorates.", Set.of("second"), selected.get(List.of(8, 8)));
+		assertEquals("A line in a nested function names the innermost one.", Set.of("inner"), selected.get(List.of(11, 11)));
+		assertEquals("A blank line inside a function names that function.", Set.of("second"), selected.get(List.of(12, 12)));
+		assertEquals("Lines spanning two functions name both.", Set.of("first", "second"), selected.get(List.of(4, 9)));
+		assertEquals("A method is named like a function.", Set.of("method"), selected.get(List.of(17, 18)));
+		assertEquals("A class's own line is in no function, so every function is named.", all, selected.get(List.of(16, 16)));
+		assertEquals("A module-level line is in no function, so every function is named.", all, selected.get(List.of(21, 21)));
+		assertEquals("A file with no functions names none.", Set.of(), selected.get(List.of()));
+	}
+
+	/**
+	 * A class or function selected in the explorer names the functions within it, not every function in its file
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1414). The selection carries the line of the class's or
+	 * function's header.
+	 */
+	@Test
+	public void testExplorerNodeSelection() throws Exception {
+		Path a = getAbsolutePath(this.getInputTestFileName("A"));
+
+		Map<String, Set<String>> selected = this.inProject(Map.of("A.py", a, "B.py", a.resolveSibling("B.py")), project -> {
+			IFile file = project.getFile("A.py");
+			Map<String, Set<String>> ret = new HashMap<>();
+			java.util.function.Function<Set<FunctionDefinition>, Set<String>> names = s -> s.stream()
+					.map(d -> NodeUtils.getRepresentationString(d.getFunctionDef())).collect(toSet());
+
+			ret.put("no functions",
+					names.apply(edu.cuny.hunter.hybridize.core.utils.Util.getFunctionDefinitionsWithin(project.getFile("B.py"), 1)));
+			ret.put("file", names.apply(edu.cuny.hunter.hybridize.core.utils.Util.getFunctionDefinitions(List.of(file))));
+			ret.put("no resource", names.apply(edu.cuny.hunter.hybridize.core.utils.Util.getFunctionDefinitions(List.of(new Object()))));
+
+			for (int line : List.of(4, 9, 10, 16, 17, 21))
+				ret.put("line " + line, names.apply(edu.cuny.hunter.hybridize.core.utils.Util.getFunctionDefinitionsWithin(file, line)));
+
+			// The explorer's own nodes, built as PyDev's navigator builds them: from the outline of the file's module.
+			SimpleNode module = edu.cuny.hunter.hybridize.core.utils.Util.getFunctionDefinitions(file).iterator().next()
+					.getContainingModule();
+			ParsedItem root = new ParsedItem(OutlineCreatorVisitor.create(module).getAll().toArray(new ASTEntryWithChildren[0]), null);
+			PythonProjectSourceFolder sourceFolder = new PythonProjectSourceFolder(project, project);
+			PythonFile pythonFile = new PythonFile(sourceFolder, file, sourceFolder);
+			Deque<ParsedItem> items = new ArrayDeque<>();
+
+			for (IParsedItem child : root.getChildren())
+				items.add((ParsedItem) child);
+
+			while (!items.isEmpty()) {
+				ParsedItem item = items.pop();
+				String name = NodeUtils.getRepresentationString(item.getAstThis().node);
+				ret.put("node " + name, names.apply(edu.cuny.hunter.hybridize.core.utils.Util
+						.getFunctionDefinitions(List.of(new PythonNode(pythonFile, pythonFile, item)))));
+
+				for (IParsedItem child : item.getChildren())
+					items.add((ParsedItem) child);
+			}
+
+			return ret;
+		});
+
+		assertEquals("A function names itself.", Set.of("first"), selected.get("line 4"));
+		assertEquals("A decorated function names itself and the function nested in it.", Set.of("second", "inner"), selected.get("line 9"));
+		assertEquals("A nested function names itself.", Set.of("inner"), selected.get("line 10"));
+		assertEquals("A class names its methods.", Set.of("method"), selected.get("line 16"));
+		assertEquals("A method names itself.", Set.of("method"), selected.get("line 17"));
+		assertEquals("A line no class or function starts on names none.", Set.of(), selected.get("line 21"));
+		assertEquals("A file with no functions names none.", Set.of(), selected.get("no functions"));
+		assertEquals("A selected file names every function in it.", Set.of("first", "second", "inner", "method"), selected.get("file"));
+		assertEquals("An element that is no resource names none.", Set.of(), selected.get("no resource"));
+
+		assertEquals("The explorer's function node names that function.", Set.of("first"), selected.get("node first"));
+		assertEquals("The explorer's decorated function node names it and its nested function.", Set.of("second", "inner"),
+				selected.get("node second"));
+		assertEquals("The explorer's nested function node names itself.", Set.of("inner"), selected.get("node inner"));
+		assertEquals("The explorer's class node names its methods.", Set.of("method"), selected.get("node C"));
+		assertEquals("The explorer's method node names itself.", Set.of("method"), selected.get("node method"));
 	}
 
 	/**
