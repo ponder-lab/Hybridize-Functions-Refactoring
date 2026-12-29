@@ -14889,9 +14889,10 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * passing an extra keyword or unpacking a non-empty mapping raises {@code TypeError}.
 	 * <p>
 	 * {@code plain}, {@code named} and {@code Holder.method} receive no keyword in the slot and get a signature. {@code extra} receives one
-	 * no named parameter takes, and {@code unpacked} an unpacked mapping, so both are withheld. {@code null_named} pins the analysis's
-	 * convention for an unpacked mapping, a keyword named {@code null}: it is taken for an unpack even beside a parameter of that name. The
-	 * developer-supplied signature on {@code supplied_unreached} draws no warning, since no keyword reaches its slot.
+	 * no named parameter takes, and {@code unpacked} an unpacked mapping, so both are withheld, and so is {@code uncalled}, which no call
+	 * site reaches to settle it. {@code null_named} pins the analysis's convention for an unpacked mapping, a keyword named {@code null}:
+	 * it is taken for an unpack even beside a parameter of that name. The developer-supplied signature on {@code supplied_unreached} draws
+	 * no warning, since no keyword reaches its slot.
 	 */
 	@Test
 	public void testVariableKeywordParameterCallSites() throws Exception {
@@ -14925,6 +14926,11 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 					function.getInferredInputSignatureAbsenceReason());
 			assertFalse("Nor is it an input-signature candidate.", function.isSignatureCandidate());
 		}
+
+		Function uncalled = findFunction(functions, "uncalled");
+		assertTrue("No call site settles what reaches `uncalled`'s rest-keyword slot, so it may receive a keyword.",
+				uncalled.mayReceiveVariableKeywordArgument());
+		assertFalse("So it is not an input-signature candidate.", uncalled.isSignatureCandidate());
 
 		Function suppliedUnreached = findFunction(functions, "supplied_unreached");
 		assertFalse("No call site reaches `supplied_unreached`'s rest-keyword slot.",

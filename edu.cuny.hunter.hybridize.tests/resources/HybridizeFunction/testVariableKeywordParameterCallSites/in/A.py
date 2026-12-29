@@ -34,6 +34,11 @@ def null_named(x, null=None, **kwargs):
     return tf.matmul(x, x)
 
 
+# Never called, so nothing settles what reaches the slot, and ignorance is not absence.
+def uncalled(x, **kwargs):
+    return tf.matmul(x, x)
+
+
 # The function's own signature has not disabled a slot no keyword reaches: no warning.
 @tf.function(input_signature=[tf.TensorSpec(shape=(2, 2), dtype=tf.float32)])
 def supplied_unreached(x, **kwargs):
