@@ -48,7 +48,7 @@ public class HybridizeFunctionEditorHandler extends AbstractHandler {
 		try {
 			// The editor numbers lines from 0 and the parser from 1. A selection whose lines the editor can't give names the whole file.
 			if (textSelection.getStartLine() < 0 || textSelection.getEndLine() < 0)
-				functions = getFunctionDefinitions((IResource) file);
+				functions = getFunctionDefinitions(file);
 			else
 				functions = getFunctionDefinitions(file, textSelection.getStartLine() + 1, textSelection.getEndLine() + 1);
 		} catch (CoreException | IOException e) {
