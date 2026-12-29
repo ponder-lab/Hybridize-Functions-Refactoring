@@ -196,7 +196,9 @@ public class Util {
 		int first = getFirstLine(selected.get());
 		int last = lastLines.get(selected.get());
 
-		return all.stream().filter(f -> first <= getFirstLine(f.getFunctionDef()) && lastLines.getOrDefault(f.getFunctionDef(), 0) <= last)
+		// A definition that starts inside the selected one lies within it, so its own last line, which may count trailing comments, is not
+		// needed.
+		return all.stream().filter(f -> first <= getFirstLine(f.getFunctionDef()) && getFirstLine(f.getFunctionDef()) <= last)
 				.collect(Collectors.toSet());
 	}
 
