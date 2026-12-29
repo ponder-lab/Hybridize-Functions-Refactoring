@@ -7158,6 +7158,14 @@ public class Function {
 			return;
 		}
 
+		if (this.mayDeclarePositionalOnlyParameter()) {
+			// A keyword naming a positional-only parameter lands in the rest-keyword one, but the parser drops the marker, so call sites
+			// can't settle it. Leave the cache null.
+			LOG.info("Can't determine whether a keyword reaches the rest-keyword parameter of " + this
+					+ ", which may declare positional-only parameters.");
+			return;
+		}
+
 		Set<CGNode> nodes = this.getNodes(callGraph);
 
 		if (nodes.isEmpty()) {
@@ -7168,6 +7176,29 @@ public class Function {
 
 		this.keywordReachesVariableKeywordParameter = this.isVariableKeywordArgumentPassed(nodes, callGraph);
 		LOG.info("A keyword reaches the rest-keyword parameter of " + this + ": " + this.keywordReachesVariableKeywordParameter + ".");
+	}
+
+	/**
+	 * Returns whether this function's header may declare positional-only parameters, that is, whether it contains a {@code /}. The parser
+	 * accepts the marker but keeps no trace of it, so a parameter before it reads like one a keyword can name, while at run time a keyword
+	 * of that name lands in the rest-keyword parameter. Any {@code /} between the function's name and its body counts, including one in a
+	 * default value, an annotation or a comment, which can only over-withhold.
+	 *
+	 * @return {@code true} if the header contains a {@code /} or can't be read.
+	 */
+	private boolean mayDeclarePositionalOnlyParameter() {
+		FunctionDef def = this.getFunctionDefinition().getFunctionDef();
+		IDocument document = this.getContainingDocument();
+
+		try {
+			int start = document.getLineOffset(def.name.beginLine - 1) + def.name.beginColumn - 1;
+			stmtType first = def.body[0];
+			int end = document.getLineOffset(first.beginLine - 1) + first.beginColumn - 1;
+			return document.get(start, end - start).indexOf('/') >= 0;
+		} catch (BadLocationException e) {
+			LOG.warn("Can't read the header of " + this + ".", e);
+			return true;
+		}
 	}
 
 	/**

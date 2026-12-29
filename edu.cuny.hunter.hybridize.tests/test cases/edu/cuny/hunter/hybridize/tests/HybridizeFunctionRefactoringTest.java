@@ -14940,6 +14940,28 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * A keyword naming a positional-only parameter lands in the rest-keyword parameter
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1397). The parser drops the {@code /} marker, so the call
+	 * site's {@code a=} reads like a keyword {@code a} takes; any {@code /} in the header withholds instead.
+	 */
+	@Test
+	public void testVariableKeywordParameterPositionalOnly() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Set<Function> functions = this.getFunctions();
+
+		for (String name : List.of("positional_only", "positional_only_unreached")) {
+			Function function = findFunction(functions, name);
+
+			assertTrue("`" + name + "` may receive a keyword in its rest-keyword slot.", function.mayReceiveVariableKeywordArgument());
+			assertEquals("So no signature is written for `" + name + "`.",
+					Optional.of(InferenceResult.AbsenceReason.VARIABLE_KEYWORD_PARAMETER),
+					function.getInferredInputSignatureAbsenceReason());
+			assertFalse("Nor is it an input-signature candidate.", function.isSignatureCandidate());
+		}
+	}
+
+	/**
 	 * A decorator between {@code @tf.function} and the definition withholds the signature
 	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1046). {@code tf.function} traces the callable the decorator
 	 * returns, so a signature constrains that callable's arguments, while the definition's parameters see only what the decorator passes
