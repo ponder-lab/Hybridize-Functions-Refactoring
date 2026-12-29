@@ -44,22 +44,32 @@ public class HybridizeFunctionHandler extends AbstractHandler {
 				throw new ExecutionException("Unable to get functions from selections.", e);
 			}
 
-			if (functions != null) {
-				LOG.info("Found " + functions.size() + " function definition(s).");
-
-				Set<FunctionDefinition> availableFunctions = functions.stream()
-						.filter(f -> RefactoringAvailabilityTester.isHybridizationAvailable(f.getFunctionDef()))
-						.collect(Collectors.toSet());
-				LOG.info("Found " + availableFunctions.size() + " available functions.");
-
-				Shell shell = getActiveShellChecked(event);
-
-				HybridizeFunctionRefactoringWizard.startRefactoring(availableFunctions, shell);
-			} else
+			if (functions != null)
+				startRefactoring(functions, event);
+			else
 				throw new ExecutionException("Unable to extract function definitions.");
 		} else
 			throw new ExecutionException("Can't extract selection: " + currentSelection + ".");
 
 		return null;
+	}
+
+	/**
+	 * Opens the refactoring wizard on those of the given functions that can be hybridized.
+	 *
+	 * @param functions The functions the user's selection names.
+	 * @param event The event invoking the command.
+	 * @throws ExecutionException If the event has no active shell.
+	 */
+	static void startRefactoring(Set<FunctionDefinition> functions, ExecutionEvent event) throws ExecutionException {
+		LOG.info("Found " + functions.size() + " function definition(s).");
+
+		Set<FunctionDefinition> availableFunctions = functions.stream()
+				.filter(f -> RefactoringAvailabilityTester.isHybridizationAvailable(f.getFunctionDef())).collect(Collectors.toSet());
+		LOG.info("Found " + availableFunctions.size() + " available functions.");
+
+		Shell shell = getActiveShellChecked(event);
+
+		HybridizeFunctionRefactoringWizard.startRefactoring(availableFunctions, shell);
 	}
 }

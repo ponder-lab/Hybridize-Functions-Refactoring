@@ -7,28 +7,42 @@
   <extension point="org.eclipse.core.expressions.definitions">
     <definition id="edu.cuny.hunter.hybridize.ui.definitions.actionSet">
       <with variable="selection">
-        <iterate ifEmpty="false" operator="and">
-          <or>
-            <and>
-              <instanceof value="org.eclipse.core.resources.IResource" />
-              <test property="org.eclipse.core.resources.projectNature" value="org.python.pydev.pythonNature" />
-              <or>
-                <instanceof value="org.eclipse.core.resources.IContainer" />
-                <test property="org.eclipse.core.resources.extension" value="py" />
-              </or>
-            </and>
-            <instanceof value="org.python.pydev.navigator.elements.PythonSourceFolder" />
-            <instanceof value="org.python.pydev.navigator.elements.PythonFolder" />
-            <and>
-              <instanceof value="org.python.pydev.navigator.elements.PythonFile" />
-              <adapt type="org.eclipse.core.resources.IResource">
-                <test property="org.eclipse.core.resources.extension" value="py" />
-              </adapt>
-            </and>
-            <instanceof value="org.python.pydev.navigator.elements.PythonNode" />
-          </or>
-        </iterate>
+        <and>
+          <instanceof value="org.eclipse.jface.viewers.IStructuredSelection" />
+          <iterate ifEmpty="false" operator="and">
+            <or>
+              <and>
+                <instanceof value="org.eclipse.core.resources.IResource" />
+                <test property="org.eclipse.core.resources.projectNature" value="org.python.pydev.pythonNature" />
+                <or>
+                  <instanceof value="org.eclipse.core.resources.IContainer" />
+                  <test property="org.eclipse.core.resources.extension" value="py" />
+                </or>
+              </and>
+              <instanceof value="org.python.pydev.navigator.elements.PythonSourceFolder" />
+              <instanceof value="org.python.pydev.navigator.elements.PythonFolder" />
+              <and>
+                <instanceof value="org.python.pydev.navigator.elements.PythonFile" />
+                <adapt type="org.eclipse.core.resources.IResource">
+                  <test property="org.eclipse.core.resources.extension" value="py" />
+                </adapt>
+              </and>
+              <instanceof value="org.python.pydev.navigator.elements.PythonNode" />
+            </or>
+          </iterate>
+        </and>
       </with>
+    </definition>
+    <definition id="edu.cuny.hunter.hybridize.ui.definitions.pythonEditor">
+      <with variable="activePartId">
+        <equals value="org.python.pydev.editor.PythonEditor" />
+      </with>
+    </definition>
+    <definition id="edu.cuny.hunter.hybridize.ui.definitions.available">
+      <or>
+        <reference definitionId="edu.cuny.hunter.hybridize.ui.definitions.actionSet" />
+        <reference definitionId="edu.cuny.hunter.hybridize.ui.definitions.pythonEditor" />
+      </or>
     </definition>
   </extension>
   <extension point="org.eclipse.ui.handlers">
@@ -37,12 +51,17 @@
         <reference definitionId="edu.cuny.hunter.hybridize.ui.definitions.actionSet" />
       </activeWhen>
     </handler>
+    <handler class="edu.cuny.hunter.hybridize.ui.handlers.HybridizeFunctionEditorHandler" commandId="edu.cuny.hunter.hybridize.function.command">
+      <activeWhen>
+        <reference definitionId="edu.cuny.hunter.hybridize.ui.definitions.pythonEditor" />
+      </activeWhen>
+    </handler>
   </extension>
   <extension point="org.eclipse.ui.menus">
     <menuContribution locationURI="menu:edit?before=editEnd">
       <command commandId="edu.cuny.hunter.hybridize.function.command" id="edu.cuny.hunter.hybridize.function.menus.command" label="%HybridizeFunctionLabel" mnemonic="%command.mnemonic">
         <visibleWhen>
-          <reference definitionId="edu.cuny.hunter.hybridize.ui.definitions.actionSet" />
+          <reference definitionId="edu.cuny.hunter.hybridize.ui.definitions.available" />
         </visibleWhen>
       </command>
     </menuContribution>
@@ -50,6 +69,27 @@
       <command commandId="edu.cuny.hunter.hybridize.function.command" label="%HybridizeFunctionLabel" style="push">
         <visibleWhen>
           <reference definitionId="edu.cuny.hunter.hybridize.ui.definitions.actionSet" />
+        </visibleWhen>
+      </command>
+    </menuContribution>
+    <menuContribution locationURI="popup:org.python.pydev.ui.actions.menu?after=pydev">
+      <command commandId="edu.cuny.hunter.hybridize.function.command" label="%HybridizeFunctionLabel" style="push">
+        <visibleWhen>
+          <reference definitionId="edu.cuny.hunter.hybridize.ui.definitions.actionSet" />
+        </visibleWhen>
+      </command>
+    </menuContribution>
+    <menuContribution locationURI="menu:org.python.pydev.refactoring.refactoringMenu?after=pepticRefactoringGroup">
+      <command commandId="edu.cuny.hunter.hybridize.function.command" label="%HybridizeFunctionLabel" style="push">
+        <visibleWhen>
+          <reference definitionId="edu.cuny.hunter.hybridize.ui.definitions.pythonEditor" />
+        </visibleWhen>
+      </command>
+    </menuContribution>
+    <menuContribution locationURI="popup:org.python.pydev.editor.refactoring?after=pepticRefactoringGroup">
+      <command commandId="edu.cuny.hunter.hybridize.function.command" label="%HybridizeFunctionLabel" style="push">
+        <visibleWhen>
+          <reference definitionId="edu.cuny.hunter.hybridize.ui.definitions.pythonEditor" />
         </visibleWhen>
       </command>
     </menuContribution>
