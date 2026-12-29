@@ -38,10 +38,12 @@ public sealed interface InferenceResult {
 		 * accepts, so the slot stops absorbing anything and any caller passing a keyword raises {@code TypeError} where it previously
 		 * succeeded. For a Keras layer the caller is the framework: Keras inspects {@code call}'s declaration, sees that {@code **kwargs}
 		 * can take {@code training}, and passes it, so the layer breaks with no keyword written by the developer anywhere. Declining is
-		 * therefore about behavior preservation rather than about coverage, and it is decided on the declaration alone, since the callers
-		 * that matter are outside the analyzed program. Blocks the function before the per-parameter dispatch, so no parameter is named.
-		 * The rest-positional ({@code *args}) slot is deliberately not covered: Keras passes {@code training} by keyword only, so it does
-		 * not reach a function that cannot accept one, and the exposure there needs a caller passing extra positional arguments (#902).
+		 * therefore about behavior preservation rather than about coverage. For a Keras {@code call} override it is decided on the
+		 * declaration alone, since the caller that matters is outside the analyzed program; otherwise, only when a call site may pass a
+		 * keyword the slot takes, or when no call site settles it (#1397). Blocks the function before the per-parameter dispatch, so no
+		 * parameter is named. The rest-positional ({@code *args}) slot is deliberately not covered: Keras passes {@code training} by
+		 * keyword only, so it does not reach a function that cannot accept one, and the exposure there needs a caller passing extra
+		 * positional arguments (#902).
 		 */
 		VARIABLE_KEYWORD_PARAMETER,
 
