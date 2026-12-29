@@ -7132,8 +7132,9 @@ public class Function {
 	/**
 	 * The name the analysis gives a mapping unpack ({@code **d}) among a call's keywords: the front end names it by the absent keyword
 	 * name, which the translator turns into the string {@code "null"}. A convention rather than a published flag, so
-	 * {@code testVariableKeywordParameterCallSites} pins it, and since a keyword written {@code null=} carries the same name, it is always
-	 * taken for an unpack, even beside a parameter named {@code null}: the conflation can only over-withhold.
+	 * {@code testVariableKeywordParameterCallSites} pins it until the analysis publishes one (https://github.com/wala/ML/issues/1579), and
+	 * since a keyword written {@code null=} carries the same name, it is always taken for an unpack, even beside a parameter named
+	 * {@code null}: the conflation can only over-withhold.
 	 */
 	private static final String MAPPING_UNPACK_KEYWORD = "null";
 
@@ -7202,7 +7203,7 @@ public class Function {
 						sawCallSite = true;
 
 						for (String keyword : invoke.getKeywords())
-							// TODO: Read a mapping unpack off a published accessor once the analysis has one, rather than off its name.
+							// TODO: Read a mapping unpack off a published accessor rather than off its name (wala/ML#1579).
 							if (MAPPING_UNPACK_KEYWORD.equals(keyword) || !names.contains(keyword))
 								return TRUE;
 					}
