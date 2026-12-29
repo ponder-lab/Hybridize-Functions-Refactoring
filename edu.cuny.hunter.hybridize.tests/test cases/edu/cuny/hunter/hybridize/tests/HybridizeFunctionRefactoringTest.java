@@ -23063,15 +23063,19 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	/**
 	 * Test for https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1414. A Python editor's selected lines name the
 	 * innermost function enclosing them, its decorators included; otherwise the functions they overlap; otherwise, when they touch no
-	 * function, every function in the file.
+	 * function, every function in the file, which for a file with none is none.
 	 */
 	@Test
 	public void testEditorSelection() throws Exception {
 		Path a = getAbsolutePath(this.getInputTestFileName("A"));
 
-		Map<List<Integer>, Set<String>> selected = this.inProject(Map.of("A.py", a), project -> {
+		Map<List<Integer>, Set<String>> selected = this.inProject(Map.of("A.py", a, "B.py", a.resolveSibling("B.py")), project -> {
 			IFile file = project.getFile("A.py");
 			Map<List<Integer>, Set<String>> ret = new HashMap<>();
+
+			// A file with no functions names none, wherever the selection is.
+			ret.put(List.of(), edu.cuny.hunter.hybridize.core.utils.Util.getFunctionDefinitions(project.getFile("B.py"), 1, 1).stream()
+					.map(d -> NodeUtils.getRepresentationString(d.getFunctionDef())).collect(toSet()));
 
 			for (List<Integer> lines : List.of(List.of(5, 5), List.of(8, 8), List.of(11, 11), List.of(12, 12), List.of(4, 9),
 					List.of(17, 18), List.of(16, 16), List.of(21, 21)))
@@ -23091,6 +23095,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertEquals("A method is named like a function.", Set.of("method"), selected.get(List.of(17, 18)));
 		assertEquals("A class's own line is in no function, so every function is named.", all, selected.get(List.of(16, 16)));
 		assertEquals("A module-level line is in no function, so every function is named.", all, selected.get(List.of(21, 21)));
+		assertEquals("A file with no functions names none.", Set.of(), selected.get(List.of()));
 	}
 
 	/**
