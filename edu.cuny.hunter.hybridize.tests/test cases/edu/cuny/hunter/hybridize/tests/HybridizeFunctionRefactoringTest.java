@@ -14833,8 +14833,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * Pins the {@code **kwargs} decline of https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/902. An
 	 * {@code input_signature} fixes the arguments a function accepts, so a declared rest-keyword slot stops absorbing anything and a caller
 	 * passing a keyword raises {@code TypeError} where it previously succeeded. Writing one is therefore not a coverage question but a
-	 * behavior-preserving one, and the decline is decided on the declaration alone, since the callers that make it fatal are outside the
-	 * analyzed program.
+	 * behavior-preserving one, decided on what can reach the slot
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1397).
 	 * <p>
 	 * Keras is that caller for a layer. It reads {@code call}'s declaration, sees that {@code **kwargs} can accept {@code training}, and
 	 * passes it, so a signature on {@code Absorbing.call} would break a layer that runs today. Runtime-verified on the pinned TF 2.9.3: the
@@ -14844,8 +14844,9 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * <p>
 	 * {@code Positional.call} declares no such slot and keeps its signature, which is what localizes the decline to the shape that needs
 	 * it. Both still convert at P1: hybridizing is behavior-preserving whether or not a specification may be written, and only the
-	 * specification is withheld. {@code absorbing_function} carries the slot without being a layer, pinning that the decline is read off
-	 * the declaration rather than off Keras membership, since an ordinary caller may pass a keyword too.
+	 * specification is withheld. {@code absorbing_function} carries the slot without being a layer, and its caller passes a keyword no
+	 * named parameter takes, pinning that an ordinary caller reaching the slot is declined too. {@code supplied_and_absorbing}'s caller
+	 * passes one as well, which is what makes its own signature a problem worth a warning.
 	 */
 	@Test
 	public void testVariableKeywordParameter() throws Exception {
@@ -14857,6 +14858,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 			Function function = findFunction(functions, name);
 
 			assertTrue("`" + name + "` declares a rest-keyword slot.", function.hasVariableKeywordParameter());
+			assertTrue("A keyword reaches `" + name + "`'s rest-keyword slot.", function.mayReceiveVariableKeywordArgument());
 			assertEquals("No signature is written for it, since one would stop that slot absorbing keywords.",
 					Optional.of(InferenceResult.AbsenceReason.VARIABLE_KEYWORD_PARAMETER),
 					function.getInferredInputSignatureAbsenceReason());
@@ -14877,6 +14879,56 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertEquals("So its signature is untouched, which localizes the decline.", "[tf.TensorSpec(shape=(2, 2), dtype=tf.float32)]",
 				positional.getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
 		assertEquals("`Positional.call` converts (P1).", P1, positional.getPassingPrecondition());
+	}
+
+	/**
+	 * Pins that a rest-keyword ({@code **kwargs}) slot outside Keras withholds an input signature only when a call site can reach it
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1397). Every caller of such a function is in the analyzed
+	 * program, so its call sites settle what Keras's do not for a layer. Runtime-verified on the pinned TF 2.9.3: under an
+	 * {@code input_signature}, {@code f(x)}, {@code f(x=x)} and a {@code tf.Module} method called as {@code m(x)} succeed, while a call
+	 * passing an extra keyword or unpacking a non-empty mapping raises {@code TypeError}.
+	 * <p>
+	 * {@code plain}, {@code named} and {@code Holder.method} receive no keyword in the slot and get a signature. {@code extra} receives one
+	 * no named parameter takes, and {@code unpacked} an unpacked mapping, so both are withheld. {@code null_named} pins the analysis's
+	 * convention for an unpacked mapping, a keyword named {@code null}: it is taken for an unpack even beside a parameter of that name. The
+	 * developer-supplied signature on {@code supplied_unreached} draws no warning, since no keyword reaches its slot.
+	 */
+	@Test
+	public void testVariableKeywordParameterCallSites() throws Exception {
+		this.setInferInputSignatures(true);
+
+		Set<Function> functions = this.getFunctions();
+
+		for (String name : List.of("plain", "Holder.method")) {
+			Function function = findFunction(functions, name);
+
+			assertTrue("`" + name + "` declares a rest-keyword slot.", function.hasVariableKeywordParameter());
+			assertFalse("No call site reaches `" + name + "`'s rest-keyword slot.", function.mayReceiveVariableKeywordArgument());
+			assertEquals("So its signature is written.", "[tf.TensorSpec(shape=(2, 2), dtype=tf.float32)]",
+					function.getInferredInputSignature().orElseThrow().toTensorSpecList("tf."));
+			assertTrue("And it is an input-signature candidate.", function.isSignatureCandidate());
+		}
+
+		Function named = findFunction(functions, "named");
+		assertFalse("A keyword a named parameter takes does not reach the slot.", named.mayReceiveVariableKeywordArgument());
+		assertNotEquals("So the slot withholds nothing.", Optional.of(InferenceResult.AbsenceReason.VARIABLE_KEYWORD_PARAMETER),
+				named.getInferredInputSignatureAbsenceReason());
+
+		for (String name : List.of("extra", "unpacked", "null_named")) {
+			Function function = findFunction(functions, name);
+
+			assertTrue("A call site reaches `" + name + "`'s rest-keyword slot.", function.mayReceiveVariableKeywordArgument());
+			assertEquals("So no signature is written for it.", Optional.of(InferenceResult.AbsenceReason.VARIABLE_KEYWORD_PARAMETER),
+					function.getInferredInputSignatureAbsenceReason());
+			assertFalse("Nor is it an input-signature candidate.", function.isSignatureCandidate());
+			assertEquals("`" + name + "` still converts (P1); only the specification is withheld.", P1, function.getPassingPrecondition());
+		}
+
+		Function suppliedUnreached = findFunction(functions, "supplied_unreached");
+		assertFalse("No call site reaches `supplied_unreached`'s rest-keyword slot.",
+				suppliedUnreached.mayReceiveVariableKeywordArgument());
+		assertTrue("So its supplied signature draws no warning about the slot.", Arrays.stream(suppliedUnreached.getStatus().getEntries())
+				.noneMatch(e -> e.getSeverity() == RefactoringStatus.WARNING && e.getMessage().contains("`**kwargs` parameter alongside")));
 	}
 
 	/**
