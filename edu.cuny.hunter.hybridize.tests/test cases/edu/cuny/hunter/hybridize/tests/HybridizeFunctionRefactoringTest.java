@@ -23107,9 +23107,19 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	public void testExplorerNodeSelection() throws Exception {
 		Path a = getAbsolutePath(this.getInputTestFileName("A"));
 
-		Map<Integer, Set<String>> selected = this.inProject(Map.of("A.py", a), project -> {
+		Map<Integer, Set<String>> selected = this.inProject(Map.of("A.py", a, "B.py", a.resolveSibling("B.py")), project -> {
 			IFile file = project.getFile("A.py");
 			Map<Integer, Set<String>> ret = new HashMap<>();
+
+			// A file with no functions names none; keyed by 0, which no line takes.
+			ret.put(0, edu.cuny.hunter.hybridize.core.utils.Util.getFunctionDefinitionsWithin(project.getFile("B.py"), 1).stream()
+					.map(d -> NodeUtils.getRepresentationString(d.getFunctionDef())).collect(toSet()));
+
+			// A selected file still names every function in it, and an element that is no resource names none; keyed by -1 and -2.
+			ret.put(-1, edu.cuny.hunter.hybridize.core.utils.Util.getFunctionDefinitions(List.of(file)).stream()
+					.map(d -> NodeUtils.getRepresentationString(d.getFunctionDef())).collect(toSet()));
+			ret.put(-2, edu.cuny.hunter.hybridize.core.utils.Util.getFunctionDefinitions(List.of(new Object())).stream()
+					.map(d -> NodeUtils.getRepresentationString(d.getFunctionDef())).collect(toSet()));
 
 			for (int line : List.of(4, 9, 10, 16, 17, 21))
 				ret.put(line, edu.cuny.hunter.hybridize.core.utils.Util.getFunctionDefinitionsWithin(file, line).stream()
@@ -23124,6 +23134,9 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertEquals("A class names its methods.", Set.of("method"), selected.get(16));
 		assertEquals("A method names itself.", Set.of("method"), selected.get(17));
 		assertEquals("A line no class or function starts on names none.", Set.of(), selected.get(21));
+		assertEquals("A file with no functions names none.", Set.of(), selected.get(0));
+		assertEquals("A selected file names every function in it.", Set.of("first", "second", "inner", "method"), selected.get(-1));
+		assertEquals("An element that is no resource names none.", Set.of(), selected.get(-2));
 	}
 
 	/**
