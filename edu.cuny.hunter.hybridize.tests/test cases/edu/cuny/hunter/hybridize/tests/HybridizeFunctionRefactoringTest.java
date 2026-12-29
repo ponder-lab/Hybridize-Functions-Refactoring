@@ -23099,6 +23099,34 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * A class or function selected in the explorer names the functions within it, not every function in its file
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1414). The selection carries the line of the class's or
+	 * function's header.
+	 */
+	@Test
+	public void testExplorerNodeSelection() throws Exception {
+		Path a = getAbsolutePath(this.getInputTestFileName("A"));
+
+		Map<Integer, Set<String>> selected = this.inProject(Map.of("A.py", a), project -> {
+			IFile file = project.getFile("A.py");
+			Map<Integer, Set<String>> ret = new HashMap<>();
+
+			for (int line : List.of(4, 9, 10, 16, 17, 21))
+				ret.put(line, edu.cuny.hunter.hybridize.core.utils.Util.getFunctionDefinitionsWithin(file, line).stream()
+						.map(d -> NodeUtils.getRepresentationString(d.getFunctionDef())).collect(toSet()));
+
+			return ret;
+		});
+
+		assertEquals("A function names itself.", Set.of("first"), selected.get(4));
+		assertEquals("A decorated function names itself and the function nested in it.", Set.of("second", "inner"), selected.get(9));
+		assertEquals("A nested function names itself.", Set.of("inner"), selected.get(10));
+		assertEquals("A class names its methods.", Set.of("method"), selected.get(16));
+		assertEquals("A method names itself.", Set.of("method"), selected.get(17));
+		assertEquals("A line no class or function starts on names none.", Set.of(), selected.get(21));
+	}
+
+	/**
 	 * Test for #1360. A call whose resolution fails inside PyDev, with a {@link RuntimeException} or a {@link StackOverflowError}, is left
 	 * out of the calls and logged as a warning, and the collection goes on: the calls nested in its arguments, and the calls after it, are
 	 * still collected.
