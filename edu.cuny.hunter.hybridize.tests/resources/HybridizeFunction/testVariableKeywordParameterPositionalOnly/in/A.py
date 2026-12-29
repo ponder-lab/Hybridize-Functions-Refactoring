@@ -13,7 +13,7 @@ def positional_only_unreached(x, /, **kwargs):
     return tf.matmul(x, x)
 
 
-# A plain neighbour, analyzed as usual: the `/` drops only its own function, not the file.
+# A plain neighbour, which loses its node with the module today.
 def neighbour(x, **kwargs):
     return tf.matmul(x, x)
 

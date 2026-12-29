@@ -14944,9 +14944,9 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1397). The parser drops the {@code /} marker, so the call
 	 * site's {@code a=} reads like a keyword {@code a} takes; any {@code /} in the header withholds instead.
 	 * <p>
-	 * Today the analysis builds no call-graph node for a function with positional-only parameters, so these are withheld before the header
-	 * is read, and the guard is not yet what withholds them. The pin below fails once the analysis models them, which is when this test
-	 * should be strengthened to fail without the guard.
+	 * Today the analysis builds no call-graph node for a module containing a function with positional-only parameters, so these are
+	 * withheld before the header is read, and the guard is not yet what withholds them. The pin below fails once the analysis models them,
+	 * which is when this test should be strengthened to fail without the guard.
 	 */
 	@Test
 	public void testVariableKeywordParameterPositionalOnly() throws Exception {
@@ -14954,9 +14954,10 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 		Set<Function> functions = this.getFunctions();
 
-		Function neighbour = findFunction(functions, "neighbour");
-		assertNotNull("A plain neighbour is analyzed, so only the `/` functions are dropped.", neighbour.getHasTensorParameter());
-		assertFalse("And its call sites are examined.", neighbour.mayReceiveVariableKeywordArgument());
+		// TODO: The whole module is lost today, not only the `/` functions, so even a plain neighbour has no node
+		// (https://github.com/wala/ML/issues/1580). Expect it analyzed once the analysis parses the header.
+		assertNull("A plain neighbour in the same module has no call-graph node today.",
+				findFunction(functions, "neighbour").getHasTensorParameter());
 
 		for (String name : List.of("positional_only", "positional_only_unreached")) {
 			Function function = findFunction(functions, name);
