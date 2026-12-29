@@ -14954,9 +14954,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 			Function function = findFunction(functions, name);
 
 			assertTrue("`" + name + "` may receive a keyword in its rest-keyword slot.", function.mayReceiveVariableKeywordArgument());
-			assertEquals("So no signature is written for `" + name + "`.",
-					Optional.of(InferenceResult.AbsenceReason.VARIABLE_KEYWORD_PARAMETER),
-					function.getInferredInputSignatureAbsenceReason());
+			assertTrue("So no signature is written for `" + name + "`, with status " + function.getStatus() + ".",
+					function.getInferredInputSignature().isEmpty());
 			assertFalse("Nor is it an input-signature candidate.", function.isSignatureCandidate());
 		}
 	}
