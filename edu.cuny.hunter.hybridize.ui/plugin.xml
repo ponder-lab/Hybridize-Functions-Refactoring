@@ -7,9 +7,26 @@
   <extension point="org.eclipse.core.expressions.definitions">
     <definition id="edu.cuny.hunter.hybridize.ui.definitions.actionSet">
       <with variable="selection">
-        <iterate ifEmpty="false" operator="or">
-          <instanceof
-                value="org.eclipse.core.resources.IProject"/>
+        <iterate ifEmpty="false" operator="and">
+          <or>
+            <and>
+              <instanceof value="org.eclipse.core.resources.IResource" />
+              <test property="org.eclipse.core.resources.projectNature" value="org.python.pydev.pythonNature" />
+              <or>
+                <instanceof value="org.eclipse.core.resources.IContainer" />
+                <test property="org.eclipse.core.resources.extension" value="py" />
+              </or>
+            </and>
+            <instanceof value="org.python.pydev.navigator.elements.PythonSourceFolder" />
+            <instanceof value="org.python.pydev.navigator.elements.PythonFolder" />
+            <and>
+              <instanceof value="org.python.pydev.navigator.elements.PythonFile" />
+              <adapt type="org.eclipse.core.resources.IResource">
+                <test property="org.eclipse.core.resources.extension" value="py" />
+              </adapt>
+            </and>
+            <instanceof value="org.python.pydev.navigator.elements.PythonNode" />
+          </or>
         </iterate>
       </with>
     </definition>
@@ -22,15 +39,14 @@
     </handler>
   </extension>
   <extension point="org.eclipse.ui.menus">
-    <menuContribution locationURI="menu:org.python.pydev.refactoring.refactoringMenu?after=additions">
-      <!-- [rk] Doesn't seem to be working -->
+    <menuContribution locationURI="menu:edit?before=editEnd">
       <command commandId="edu.cuny.hunter.hybridize.function.command" id="edu.cuny.hunter.hybridize.function.menus.command" label="%HybridizeFunctionLabel" mnemonic="%command.mnemonic">
         <visibleWhen>
           <reference definitionId="edu.cuny.hunter.hybridize.ui.definitions.actionSet" />
         </visibleWhen>
       </command>
     </menuContribution>
-    <menuContribution locationURI="popup:org.python.pydev.refactoring.refactoringMenu?after=additions">
+    <menuContribution locationURI="popup:org.eclipse.ui.popup.any?after=additions">
       <command commandId="edu.cuny.hunter.hybridize.function.command" label="%HybridizeFunctionLabel" style="push">
         <visibleWhen>
           <reference definitionId="edu.cuny.hunter.hybridize.ui.definitions.actionSet" />
