@@ -14918,10 +14918,12 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 			Function function = findFunction(functions, name);
 
 			assertTrue("A call site reaches `" + name + "`'s rest-keyword slot.", function.mayReceiveVariableKeywordArgument());
-			assertEquals("So no signature is written for it.", Optional.of(InferenceResult.AbsenceReason.VARIABLE_KEYWORD_PARAMETER),
+			assertEquals("`" + name + "` converts (P1), with `x` classified " + function.getParameters().get(0).isTensor() + " and status "
+					+ function.getStatus() + ".", P1, function.getPassingPrecondition());
+			assertEquals("But no signature is written for `" + name + "`.",
+					Optional.of(InferenceResult.AbsenceReason.VARIABLE_KEYWORD_PARAMETER),
 					function.getInferredInputSignatureAbsenceReason());
 			assertFalse("Nor is it an input-signature candidate.", function.isSignatureCandidate());
-			assertEquals("`" + name + "` still converts (P1); only the specification is withheld.", P1, function.getPassingPrecondition());
 		}
 
 		Function suppliedUnreached = findFunction(functions, "supplied_unreached");
@@ -15462,8 +15464,9 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * <li>{@code object_stored_lists}, whose list has an object stored at a computed index: the object makes it not convertible.</li>
 	 * <li>{@code extended_lists}, whose list is filled by {@code extend}. TODO: The engine doesn't model {@code extend}, which leaves the
 	 * list's catalog empty, so its contents are unknown (https://github.com/wala/ML/issues/1070).</li>
-	 * <li>{@code keywords}, which declares {@code **kwargs}, and {@code keyword_only}, which declares a keyword-only parameter without a
-	 * default. {@code keyword_only_default}'s keyword-only parameter has a default, so it is a candidate.</li>
+	 * <li>{@code keywords}, which declares {@code **kwargs} and is passed a keyword only that parameter takes, and {@code keyword_only},
+	 * which declares a keyword-only parameter without a default. {@code keyword_only_default}'s keyword-only parameter has a default, so it
+	 * is a candidate.</li>
 	 * <li>{@code strings}, which is converted to eager, so it is not decorated after the refactoring.</li>
 	 * </ul>
 	 */
@@ -15484,7 +15487,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 		assertEquals(
 				"The candidates are the functions left decorated whose required parameters are tensors or receive only values convertible "
-						+ "to tensors, with no `**kwargs` and no keyword-only parameter lacking a default.",
+						+ "to tensors, with no `**kwargs` a keyword reaches and no keyword-only parameter lacking a default.",
 				Set.of("numbers", "computed_numbers", "texts", "number_lists", "nested_number_lists", "built_lists", "concatenated_lists",
 						"same_rank_lists", "keyword_only_default"),
 				functions.stream().filter(Function::isSignatureCandidate).map(Function::getIdentifier).collect(toSet()));
