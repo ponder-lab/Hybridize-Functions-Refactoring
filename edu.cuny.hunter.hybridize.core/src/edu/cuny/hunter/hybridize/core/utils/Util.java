@@ -10,7 +10,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -50,17 +49,16 @@ import org.python.pydev.navigator.elements.IWrappedResource;
 import org.python.pydev.navigator.elements.PythonFile;
 import org.python.pydev.navigator.elements.PythonNode;
 import org.python.pydev.navigator.elements.PythonSourceFolder;
-import org.python.pydev.outline.ParsedItem;
 import org.python.pydev.parser.PyParser;
 import org.python.pydev.parser.PyParser.ParserInfo;
 import org.python.pydev.parser.jython.SimpleNode;
 import org.python.pydev.parser.jython.ast.Call;
+import org.python.pydev.parser.jython.ast.ClassDef;
 import org.python.pydev.parser.jython.ast.FunctionDef;
 import org.python.pydev.parser.jython.ast.VisitorBase;
 import org.python.pydev.parser.jython.ast.decoratorsType;
 import org.python.pydev.parser.visitors.NodeUtils;
 import org.python.pydev.parser.visitors.scope.ASTEntry;
-import org.python.pydev.parser.visitors.scope.ASTEntryWithChildren;
 import org.python.pydev.parser.visitors.scope.EasyASTIteratorVisitor;
 import org.python.pydev.plugin.nature.PythonNature;
 import org.python.pydev.shared_core.parsing.BaseParser.ParseOutput;
@@ -104,7 +102,14 @@ public class Util {
 		for (Object obj : iterable) {
 			IResource resource = toResource(obj);
 
-			if (resource != null)
+			if (resource == null)
+				continue;
+
+			// A class or function the explorer names stands for the functions within it, not for its whole file (#1414).
+			if (obj instanceof PythonNode pythonNode && resource instanceof IFile file && pythonNode.entry != null
+					&& pythonNode.entry.getAstThis() != null && pythonNode.entry.getAstThis().node != null)
+				ret.addAll(getFunctionDefinitionsWithin(file, pythonNode.entry.getAstThis().node.beginLine));
+			else
 				ret.addAll(getFunctionDefinitions(resource));
 		}
 
@@ -146,15 +151,7 @@ public class Util {
 		if (all.isEmpty())
 			return all;
 
-		// Every definition comes from one parse, so they share its module, whose walk gives each function's last line.
-		Map<FunctionDef, Integer> lastLines = new IdentityHashMap<>();
-		Iterator<ASTEntry> entries = EasyASTIteratorVisitor.create(all.iterator().next().getContainingModule()).getMethodsIterator();
-
-		while (entries.hasNext()) {
-			ASTEntry entry = entries.next();
-			lastLines.put((FunctionDef) entry.node, entry.endLine);
-		}
-
+		Map<SimpleNode, Integer> lastLines = getLastLines(all);
 		ToIntFunction<FunctionDefinition> start = f -> getFirstLine(f.getFunctionDef());
 		ToIntFunction<FunctionDefinition> end = f -> Math.max(start.applyAsInt(f), lastLines.getOrDefault(f.getFunctionDef(), 0));
 
@@ -171,16 +168,69 @@ public class Util {
 	}
 
 	/**
-	 * Returns the first line of the given function's definition: its first decorator's, or else its {@code def}'s.
+	 * Returns the {@link FunctionDefinition}s of the given Python file that lie within the class or function whose header starts at the
+	 * given line, as an explorer selection of that class or function names them
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1414): a function and the functions nested in it, or a class's
+	 * methods. The file is parsed as saved.
 	 *
-	 * @param def The function.
+	 * @param file The Python file.
+	 * @param line The line of the class's or function's header ({@code class} or {@code def}), 1-based as the parser numbers lines.
+	 * @return The {@link FunctionDefinition}s within that class or function, or none if no class or function starts there.
+	 */
+	public static Set<FunctionDefinition> getFunctionDefinitionsWithin(IFile file, int line)
+			throws ExecutionException, CoreException, IOException {
+		Set<FunctionDefinition> all = extractFunctionDefinitions(file);
+
+		if (all.isEmpty())
+			return all;
+
+		Map<SimpleNode, Integer> lastLines = getLastLines(all);
+
+		// The outermost class or function whose header is on the line, with its decorators.
+		Optional<SimpleNode> selected = lastLines.keySet().stream().filter(n -> n.beginLine == line)
+				.max(Comparator.comparingInt(lastLines::get));
+
+		if (selected.isEmpty())
+			return Set.of();
+
+		int first = getFirstLine(selected.get());
+		int last = lastLines.get(selected.get());
+
+		return all.stream().filter(f -> first <= getFirstLine(f.getFunctionDef()) && lastLines.getOrDefault(f.getFunctionDef(), 0) <= last)
+				.collect(Collectors.toSet());
+	}
+
+	/**
+	 * Returns the last line of each class and function in the module the given definitions share.
+	 *
+	 * @param definitions Definitions from one parse, so they share its module, whose walk gives each class's and function's last line.
+	 * @return Each class's and function's last line, 1-based, keyed by its node's identity.
+	 */
+	private static Map<SimpleNode, Integer> getLastLines(Set<FunctionDefinition> definitions) {
+		Map<SimpleNode, Integer> ret = new IdentityHashMap<>();
+		Iterator<ASTEntry> entries = EasyASTIteratorVisitor.create(definitions.iterator().next().getContainingModule())
+				.getClassesAndMethodsIterator();
+
+		while (entries.hasNext()) {
+			ASTEntry entry = entries.next();
+			ret.put(entry.node, entry.endLine);
+		}
+
+		return ret;
+	}
+
+	/**
+	 * Returns the first line of the given class's or function's definition: its first decorator's, or else its header's.
+	 *
+	 * @param node The class or function.
 	 * @return The first line of its definition, 1-based.
 	 */
-	private static int getFirstLine(FunctionDef def) {
-		int ret = def.beginLine;
+	private static int getFirstLine(SimpleNode node) {
+		int ret = node.beginLine;
+		decoratorsType[] decorators = node instanceof FunctionDef def ? def.decs : node instanceof ClassDef classDef ? classDef.decs : null;
 
-		if (def.decs != null)
-			for (decoratorsType decorator : def.decs)
+		if (decorators != null)
+			for (decoratorsType decorator : decorators)
 				if (decorator != null && decorator.beginLine > 0)
 					ret = Math.min(ret, decorator.beginLine);
 
@@ -189,7 +239,7 @@ public class Util {
 
 	/**
 	 * Unwraps the given selection element to its underlying {@link IResource}. Accepts raw resources, PyDev navigator elements (which wrap
-	 * a resource), and a {@link PythonNode} (whose containing file is used).
+	 * a resource), and a {@link PythonNode} (whose containing file is used; its lines narrow the functions taken from that file).
 	 *
 	 * @param obj The selection element.
 	 * @return The underlying resource, or {@code null} if the element does not correspond to one.
@@ -578,38 +628,6 @@ public class Util {
 	public static File getFile(IFile file) {
 		URI uri = file.getRawLocationURI();
 		return new File(uri);
-	}
-
-	public static Set<FunctionDefinition> process(PythonNode pythonNode) throws ExecutionException, CoreException, IOException {
-		Set<FunctionDefinition> ret = new HashSet<>();
-
-		String moduleName = getModuleName(pythonNode);
-		File file = getFile(pythonNode);
-		IFile actualFile = getActualFile(pythonNode);
-		IDocument document = getDocument(pythonNode);
-		IPythonNature nature = Util.getPythonNature(pythonNode);
-
-		ParsedItem entry = pythonNode.entry;
-		ASTEntryWithChildren ast = entry.getAstThis();
-		SimpleNode simpleNode = ast.node;
-
-		// extract function definitions.
-		FunctionExtractor functionExtractor = new FunctionExtractor();
-		try {
-			simpleNode.accept(functionExtractor);
-		} catch (Exception e) {
-			LOG.error("Failed to start refactoring.", e);
-			throw new ExecutionException("Failed to start refactoring.", e);
-		}
-
-		Collection<FunctionDef> definitions = functionExtractor.getDefinitions();
-
-		for (FunctionDef def : definitions) {
-			FunctionDefinition function = new FunctionDefinition(def, moduleName, file, actualFile, document, simpleNode, nature);
-			ret.add(function);
-		}
-
-		return ret;
 	}
 
 	private static IFile getActualFile(PythonNode pythonNode) {
