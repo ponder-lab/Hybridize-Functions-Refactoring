@@ -11,7 +11,10 @@ import java.io.InputStream;
 import java.net.URI;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -21,6 +24,8 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
+import java.util.function.ToIntFunction;
+import java.util.stream.Collectors;
 
 import org.eclipse.core.commands.ExecutionException;
 import org.eclipse.core.resources.IContainer;
@@ -52,8 +57,11 @@ import org.python.pydev.parser.jython.SimpleNode;
 import org.python.pydev.parser.jython.ast.Call;
 import org.python.pydev.parser.jython.ast.FunctionDef;
 import org.python.pydev.parser.jython.ast.VisitorBase;
+import org.python.pydev.parser.jython.ast.decoratorsType;
 import org.python.pydev.parser.visitors.NodeUtils;
+import org.python.pydev.parser.visitors.scope.ASTEntry;
 import org.python.pydev.parser.visitors.scope.ASTEntryWithChildren;
+import org.python.pydev.parser.visitors.scope.EasyASTIteratorVisitor;
 import org.python.pydev.plugin.nature.PythonNature;
 import org.python.pydev.shared_core.parsing.BaseParser.ParseOutput;
 
@@ -116,6 +124,65 @@ public class Util {
 
 		for (IFile file : getPythonSourceFiles(resource))
 			ret.addAll(extractFunctionDefinitions(file));
+
+		return ret;
+	}
+
+	/**
+	 * Returns the {@link FunctionDefinition}s of the given Python file that the lines {@code firstLine} through {@code lastLine} select, as
+	 * a Python editor's cursor or text selection does (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1414): the
+	 * innermost function whose definition, decorators included, encloses those lines; otherwise every function they overlap; otherwise,
+	 * when they touch no function, every function in the file. The file is parsed as saved.
+	 *
+	 * @param file The Python file.
+	 * @param firstLine The first selected line, 1-based as the parser numbers lines.
+	 * @param lastLine The last selected line, 1-based, no less than {@code firstLine}.
+	 * @return The selected {@link FunctionDefinition}s.
+	 */
+	public static Set<FunctionDefinition> getFunctionDefinitions(IFile file, int firstLine, int lastLine)
+			throws ExecutionException, CoreException, IOException {
+		Set<FunctionDefinition> all = extractFunctionDefinitions(file);
+
+		if (all.isEmpty())
+			return all;
+
+		// Every definition comes from one parse, so they share its module, whose walk gives each function's last line.
+		Map<FunctionDef, Integer> lastLines = new IdentityHashMap<>();
+		Iterator<ASTEntry> entries = EasyASTIteratorVisitor.create(all.iterator().next().getContainingModule()).getMethodsIterator();
+
+		while (entries.hasNext()) {
+			ASTEntry entry = entries.next();
+			lastLines.put((FunctionDef) entry.node, entry.endLine);
+		}
+
+		ToIntFunction<FunctionDefinition> start = f -> getFirstLine(f.getFunctionDef());
+		ToIntFunction<FunctionDefinition> end = f -> Math.max(start.applyAsInt(f), lastLines.getOrDefault(f.getFunctionDef(), 0));
+
+		Optional<FunctionDefinition> innermost = all.stream().filter(f -> start.applyAsInt(f) <= firstLine && lastLine <= end.applyAsInt(f))
+				.max(Comparator.comparingInt(start));
+
+		if (innermost.isPresent())
+			return Set.of(innermost.get());
+
+		Set<FunctionDefinition> overlapped = all.stream().filter(f -> start.applyAsInt(f) <= lastLine && firstLine <= end.applyAsInt(f))
+				.collect(Collectors.toSet());
+
+		return overlapped.isEmpty() ? all : overlapped;
+	}
+
+	/**
+	 * Returns the first line of the given function's definition: its first decorator's, or else its {@code def}'s.
+	 *
+	 * @param def The function.
+	 * @return The first line of its definition, 1-based.
+	 */
+	private static int getFirstLine(FunctionDef def) {
+		int ret = def.beginLine;
+
+		if (def.decs != null)
+			for (decoratorsType decorator : def.decs)
+				if (decorator != null && decorator.beginLine > 0)
+					ret = Math.min(ret, decorator.beginLine);
 
 		return ret;
 	}
