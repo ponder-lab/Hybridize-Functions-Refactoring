@@ -564,6 +564,9 @@ public class HybridizeFunctionRefactoringProcessor extends RefactoringProcessor 
 				try {
 					func.inferSuppliedParameters(callGraph, sourceModules, this.splitForFunction(subMonitor));
 					func.computeExtendsKerasCallableClass(callGraph);
+					// Whether a keyword can reach a `**kwargs` parameter, which an input signature would make raise (#1397). After the
+					// Keras check, since Keras passes `training` to a layer's `call` itself.
+					func.inferKeywordReachingVariableKeywordParameter(callGraph);
 				} catch (CoreException e) {
 					LOG.error("Can't infer supplied parameters for: " + func + ".", e);
 					throw new RuntimeException("Can't infer supplied parameters for: " + func + ".", e);

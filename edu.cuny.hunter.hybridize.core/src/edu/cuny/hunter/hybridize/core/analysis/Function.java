@@ -1168,6 +1168,15 @@ public class Function {
 	private final boolean variableKeywordParameter;
 
 	/**
+	 * Whether a keyword argument can reach this {@link Function}'s rest-keyword ({@code **kwargs}) parameter, where an
+	 * {@code input_signature} would make it raise (#1397). {@code TRUE} for a Keras {@code call} override, since Keras passes
+	 * {@code training} itself, and otherwise when a call site passes a keyword no named parameter takes or unpacks a mapping into the call.
+	 * {@code FALSE} when every call site was examined and none does. {@code null} when the function declares no such parameter, or its call
+	 * sites could not all be examined. Populated by {@link #inferKeywordReachingVariableKeywordParameter}.
+	 */
+	private Boolean keywordReachesVariableKeywordParameter;
+
+	/**
 	 * True iff this {@link Function} declares a rest-positional ({@code *args}) parameter. Read off the declaration in the constructor,
 	 * like {@link #variableKeywordParameter}, since whether the function takes arguments needs only whether the slot exists (#1329).
 	 */
@@ -2181,8 +2190,8 @@ public class Function {
 						// keyword raises today, before this refactoring touches anything. Nothing here can repair that, and rewriting
 						// the signature would not: the report is the action. Warned rather than failed, since the function's
 						// hybridization is not what is wrong with it, and gated on inference like every other signature diagnostic
-						// (#902).
-						if (this.getInferInputSignatures() && this.hasVariableKeywordParameter()
+						// (#902). Only a slot some keyword may reach is a problem: a caller passing none is unaffected (#1397).
+						if (this.getInferInputSignatures() && this.mayReceiveVariableKeywordArgument()
 								&& this.getHybridizationParameters().hasInputSignatureParam())
 							this.addWarning("This hybrid function declares a `**kwargs` parameter alongside an input signature. The "
 									+ "signature fixes the arguments the function accepts, so that parameter absorbs nothing and any "
@@ -4171,6 +4180,18 @@ public class Function {
 	 */
 	public boolean hasVariableKeywordParameter() {
 		return this.variableKeywordParameter;
+	}
+
+	/**
+	 * True iff this {@link Function} declares a rest-keyword ({@code **kwargs}) parameter that a keyword argument may reach, so that an
+	 * {@code input_signature} would make a call raise that succeeds today (#1397). Ignorance counts as reaching it: only call sites all
+	 * examined and none passing such a keyword clear it.
+	 *
+	 * @return True iff a {@code **kwargs} parameter is declared and a keyword argument may reach it.
+	 * @see #inferKeywordReachingVariableKeywordParameter(CallGraph)
+	 */
+	public boolean mayReceiveVariableKeywordArgument() {
+		return this.hasVariableKeywordParameter() && !FALSE.equals(this.keywordReachesVariableKeywordParameter);
 	}
 
 	/**
@@ -7109,6 +7130,122 @@ public class Function {
 	}
 
 	/**
+	 * The name the analysis gives a mapping unpack ({@code **d}) among a call's keywords: the front end names it by the absent keyword
+	 * name, which the translator turns into the string {@code "null"}. A convention rather than a published flag, so
+	 * {@code testVariableKeywordParameterCallSites} pins it until the analysis publishes one (https://github.com/wala/ML/issues/1579), and
+	 * since a keyword written {@code null=} carries the same name, it is always taken for an unpack, even beside a parameter named
+	 * {@code null}: the conflation can only over-withhold.
+	 */
+	private static final String MAPPING_UNPACK_KEYWORD = "null";
+
+	/**
+	 * Determines whether a keyword argument can reach this function's rest-keyword ({@code **kwargs}) parameter, storing the result for
+	 * {@link #mayReceiveVariableKeywordArgument()} (#1397). An {@code input_signature} fixes the arguments a function accepts, so that
+	 * parameter stops absorbing keywords and a call passing one raises where it used to succeed. Keras passes {@code training} to a layer's
+	 * {@code call} from outside the analyzed program, so a Keras {@code call} override always counts. Any other function's callers are all
+	 * in the program, and their call sites settle it. Must run after {@link #computeExtendsKerasCallableClass(CallGraph)}, which
+	 * {@link #isKerasCallOverride()} reads.
+	 *
+	 * @param callGraph The call graph to query for this function's callers.
+	 * @throws CoreException If the call-graph node lookup fails.
+	 */
+	public void inferKeywordReachingVariableKeywordParameter(CallGraph callGraph) throws CoreException {
+		if (!this.hasVariableKeywordParameter())
+			return;
+
+		if (this.isKerasCallOverride()) {
+			this.keywordReachesVariableKeywordParameter = TRUE;
+			return;
+		}
+
+		if (this.mayDeclarePositionalOnlyParameter()) {
+			// A keyword naming a positional-only parameter lands in the rest-keyword one, but the parser drops the marker, so call sites
+			// can't settle it. Leave the cache null.
+			LOG.info("Can't determine whether a keyword reaches the rest-keyword parameter of " + this
+					+ ", which may declare positional-only parameters.");
+			return;
+		}
+
+		Set<CGNode> nodes = this.getNodes(callGraph);
+
+		if (nodes.isEmpty()) {
+			// No node means no observable call site, which is ignorance rather than evidence of absence. Leave the cache null.
+			LOG.info("Can't determine whether a keyword reaches the rest-keyword parameter of " + this + " without a call graph node.");
+			return;
+		}
+
+		this.keywordReachesVariableKeywordParameter = this.isVariableKeywordArgumentPassed(nodes, callGraph);
+		LOG.info("A keyword reaches the rest-keyword parameter of " + this + ": " + this.keywordReachesVariableKeywordParameter + ".");
+	}
+
+	/**
+	 * Returns whether this function's header may declare positional-only parameters, that is, whether it contains a {@code /}. The parser
+	 * accepts the marker but keeps no trace of it, so a parameter before it reads like one a keyword can name, while at run time a keyword
+	 * of that name lands in the rest-keyword parameter. Any {@code /} between the function's name and its body counts, including one in a
+	 * default value, an annotation or a comment, which can only over-withhold. The analysis builds no call-graph node for such a function
+	 * today (https://github.com/wala/ML/issues/1580), so this guard takes over once it does.
+	 *
+	 * @return {@code true} if the header contains a {@code /} or can't be read.
+	 */
+	private boolean mayDeclarePositionalOnlyParameter() {
+		FunctionDef def = this.getFunctionDefinition().getFunctionDef();
+		IDocument document = this.getContainingDocument();
+
+		try {
+			int start = document.getLineOffset(def.name.beginLine - 1) + def.name.beginColumn - 1;
+			stmtType first = def.body[0];
+			int end = document.getLineOffset(first.beginLine - 1) + first.beginColumn - 1;
+			return document.get(start, end - start).indexOf('/') >= 0;
+		} catch (BadLocationException e) {
+			LOG.warn("Can't read the header of " + this + ".", e);
+			return true;
+		}
+	}
+
+	/**
+	 * Returns whether any call site of this function passes a keyword argument that no named parameter takes, or unpacks a mapping into the
+	 * call, either of which lands in the rest-keyword parameter. The caller walk is that of {@link #isSuppliedAtAnyCallSite}, whose
+	 * documentation explains why a method's trampoline stands in for its caller.
+	 *
+	 * @param nodes The call-graph nodes of this function.
+	 * @param callGraph The call graph.
+	 * @return {@code TRUE} if some call site passes such a keyword, {@code FALSE} if every reachable call site was examined and none does,
+	 *         or {@code null} if no call site was seen or one could not be examined.
+	 */
+	private Boolean isVariableKeywordArgumentPassed(Set<CGNode> nodes, CallGraph callGraph) {
+		Set<String> names = this.getParameters().stream().map(Parameter::getName).collect(Collectors.toSet());
+		boolean sawCallSite = false;
+
+		for (CGNode node : nodes)
+			for (CGNode predecessor : Iterator2Iterable.make(callGraph.getPredNodes(node))) {
+				IR ir = predecessor.getIR();
+
+				if (ir == null) {
+					LOG.warn("No IR for predecessor: " + predecessor + " of: " + this + ".");
+					return null;
+				}
+
+				for (CallSiteReference site : Iterator2Iterable.make(callGraph.getPossibleSites(predecessor, node)))
+					for (SSAAbstractInvokeInstruction instruction : ir.getCalls(site)) {
+						if (!(instruction instanceof PythonInvokeInstruction invoke)) {
+							LOG.warn("Not expecting a non-Python invoke: " + instruction + " calling: " + this + ".");
+							return null;
+						}
+
+						sawCallSite = true;
+
+						for (String keyword : invoke.getKeywords())
+							// TODO: Read a mapping unpack off a published accessor rather than off its name (wala/ML#1579).
+							if (MAPPING_UNPACK_KEYWORD.equals(keyword) || !names.contains(keyword))
+								return TRUE;
+					}
+			}
+
+		// No call site at all is ignorance, not absence.
+		return sawCallSite ? FALSE : null;
+	}
+
+	/**
 	 * Computes, for each non-{@code self} parameter, the kinds of argument its reachable call sites pass, storing the result for the
 	 * supplied-signature adjudication (issue 808). A dtype disagreement with a supplied signature behaves differently by argument kind: a
 	 * tensor of the wrong dtype raises, while a NumPy array is silently cast to the declared dtype. A call site whose argument cannot be
@@ -7370,17 +7507,19 @@ public class Function {
 		 */
 		/*
 		 * An `input_signature` fixes what the function accepts, so a rest-keyword slot stops absorbing anything and a caller passing a
-		 * keyword raises where it used to succeed. Keras is that caller for a layer, since it reads `call`'s declaration and passes
-		 * `training` precisely because `**kwargs` says it may. Decided here on the declaration rather than per parameter: the slot names no
-		 * parameter of its own, and the callers that make it fatal are outside the analyzed program, so no call-site evidence would settle
-		 * it. The function still converts with a bare decorator; only the specification is withheld (#902).
+		 * keyword raises where it used to succeed (#902). Keras is that caller for a layer, since it reads `call`'s declaration and passes
+		 * `training` precisely because `**kwargs` says it may. Any other function's callers are in the analyzed program, so its call sites
+		 * decide: the specification is withheld only when one passes a keyword no named parameter takes, or unpacks a mapping, or when they
+		 * could not all be examined (#1397). Decided here rather than per parameter, since the slot names no parameter of its own. The
+		 * function still converts with a bare decorator; only the specification is withheld.
 		 */
-		if (this.hasVariableKeywordParameter()) {
+		if (this.mayReceiveVariableKeywordArgument()) {
 			this.addInfo(INPUT_SIGNATURE_INFERENCE,
-					"`" + this + "` declares a `**kwargs` parameter. An input signature fixes the arguments the function accepts, so that "
-							+ "parameter would stop absorbing keyword arguments and any caller passing one would fail; for a Keras layer "
-							+ "that caller is Keras itself, which passes `training`. Input-signature inference is dropped and the function "
-							+ "is hybridized with a bare decorator.");
+					"`" + this + "` declares a `**kwargs` parameter that a keyword argument may reach. An input signature fixes the "
+							+ "arguments the function accepts, so that parameter would stop absorbing keyword arguments and a call passing "
+							+ "one would fail. For a Keras layer that call comes from Keras itself, which passes `training`; otherwise a "
+							+ "caller passes a keyword no named parameter takes or unpacks a mapping, or not every caller could be "
+							+ "examined. Input-signature inference is dropped and the function is hybridized with a bare decorator.");
 			return new InferenceResult.Absent(AbsenceReason.VARIABLE_KEYWORD_PARAMETER);
 		}
 
@@ -8643,7 +8782,9 @@ public class Function {
 	 * ({@link Parameter#isTensor()}), or receives only values TensorFlow converts to tensors: Python {@code int}, {@code float},
 	 * {@code bool} or {@code str} values, or lists of numbers, nested ones included when not ragged
 	 * ({@link #computeConvertibleParameters}).</li>
-	 * <li>It declares no {@code **kwargs} parameter, whatever its callers pass ({@link #hasVariableKeywordParameter()}).</li>
+	 * <li>It declares no {@code **kwargs} parameter that a keyword argument may reach: Keras's own {@code training} for a layer's
+	 * {@code call}, or otherwise a caller's keyword that no named parameter takes, or an unpacked mapping
+	 * ({@link #mayReceiveVariableKeywordArgument()}, #1397).</li>
 	 * <li>It declares no keyword-only parameter without a default value, which TensorFlow rejects beside any {@code input_signature}.</li>
 	 * </ol>
 	 * The conditions say what can be refactored; the preconditions still decide what is. As in the evaluator's hybridization candidate
@@ -8653,7 +8794,7 @@ public class Function {
 	 * @see <a href="https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1400">Issue 1400</a>
 	 */
 	public boolean isSignatureCandidate() {
-		if (!this.isDecoratedAfterRefactoring() || this.hasVariableKeywordParameter())
+		if (!this.isDecoratedAfterRefactoring() || this.mayReceiveVariableKeywordArgument())
 			return false;
 
 		for (Parameter param : this.getParameters()) {

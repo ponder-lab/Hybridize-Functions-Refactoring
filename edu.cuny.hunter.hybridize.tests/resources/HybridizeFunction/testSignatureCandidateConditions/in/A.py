@@ -148,6 +148,6 @@ object_stored = [1.0, 2.0]
 for k in range(2):
     object_stored[k] = Config()
 object_stored_lists(tf.ones(3), object_stored)
-keywords(tf.ones(3))
+keywords(tf.ones(3), flag=True)
 keyword_only(tf.ones(3), y=tf.ones(3))
 keyword_only_default(tf.ones(3))
