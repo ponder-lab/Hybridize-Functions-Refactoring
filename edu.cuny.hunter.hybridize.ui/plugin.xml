@@ -19,7 +19,12 @@
             </and>
             <instanceof value="org.python.pydev.navigator.elements.PythonSourceFolder" />
             <instanceof value="org.python.pydev.navigator.elements.PythonFolder" />
-            <instanceof value="org.python.pydev.navigator.elements.PythonFile" />
+            <and>
+              <instanceof value="org.python.pydev.navigator.elements.PythonFile" />
+              <adapt type="org.eclipse.core.resources.IResource">
+                <test property="org.eclipse.core.resources.extension" value="py" />
+              </adapt>
+            </and>
             <instanceof value="org.python.pydev.navigator.elements.PythonNode" />
           </or>
         </iterate>
