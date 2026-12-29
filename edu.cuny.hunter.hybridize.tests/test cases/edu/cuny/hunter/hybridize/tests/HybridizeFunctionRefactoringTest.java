@@ -23061,6 +23061,39 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	}
 
 	/**
+	 * Test for https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1414. A Python editor's selected lines name the
+	 * innermost function enclosing them, its decorators included; otherwise the functions they overlap; otherwise, when they touch no
+	 * function, every function in the file.
+	 */
+	@Test
+	public void testEditorSelection() throws Exception {
+		Path a = getAbsolutePath(this.getInputTestFileName("A"));
+
+		Map<List<Integer>, Set<String>> selected = this.inProject(Map.of("A.py", a), project -> {
+			IFile file = project.getFile("A.py");
+			Map<List<Integer>, Set<String>> ret = new HashMap<>();
+
+			for (List<Integer> lines : List.of(List.of(5, 5), List.of(8, 8), List.of(11, 11), List.of(12, 12), List.of(4, 9),
+					List.of(17, 18), List.of(16, 16), List.of(21, 21)))
+				ret.put(lines, edu.cuny.hunter.hybridize.core.utils.Util.getFunctionDefinitions(file, lines.get(0), lines.get(1)).stream()
+						.map(d -> NodeUtils.getRepresentationString(d.getFunctionDef())).collect(toSet()));
+
+			return ret;
+		});
+
+		Set<String> all = Set.of("first", "second", "inner", "method");
+
+		assertEquals("A line in a function's body names that function.", Set.of("first"), selected.get(List.of(5, 5)));
+		assertEquals("A decorator's line names the function it decorates.", Set.of("second"), selected.get(List.of(8, 8)));
+		assertEquals("A line in a nested function names the innermost one.", Set.of("inner"), selected.get(List.of(11, 11)));
+		assertEquals("A blank line inside a function names that function.", Set.of("second"), selected.get(List.of(12, 12)));
+		assertEquals("Lines spanning two functions name both.", Set.of("first", "second"), selected.get(List.of(4, 9)));
+		assertEquals("A method is named like a function.", Set.of("method"), selected.get(List.of(17, 18)));
+		assertEquals("A class's own line is in no function, so every function is named.", all, selected.get(List.of(16, 16)));
+		assertEquals("A module-level line is in no function, so every function is named.", all, selected.get(List.of(21, 21)));
+	}
+
+	/**
 	 * Test for #1360. A call whose resolution fails inside PyDev, with a {@link RuntimeException} or a {@link StackOverflowError}, is left
 	 * out of the calls and logged as a warning, and the collection goes on: the calls nested in its arguments, and the calls after it, are
 	 * still collected.
