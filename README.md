@@ -23,9 +23,12 @@ Once the plug-in and dependencies are installed, the refactoring can be run in t
 	1. Select "Hybridize function..." from the "Quick Access" dialog (CTRL-3).
 1. As a menu item.
 	1. Select a PyDev project, source folder, Python file, or Python node.
-	1. Choose "Hybridize function..." from the selection's context menu or from the "Edit" menu.
+	1. Choose "Hybridize function..." from the selection's context menu, its "PyDev" submenu, or the "Edit" menu.
+1. From the Python editor.
+	1. Place the cursor in a function, or select text spanning several.
+	1. Choose "Hybridize function..." from the "Refactoring" menu, the editor's context menu, or the "Edit" menu.
 
-Currently, the refactoring works only via the package explorer and the outline views. You can either select a code entity to optimize or select multiple entities. In each case, the tool will find functions in the enclosing entity to refactor.
+In the package explorer and the outline views, you can either select a code entity to optimize or select multiple entities. In each case, the tool will find functions in the enclosing entity to refactor. In the Python editor, the tool refactors the innermost function enclosing the cursor or selection, otherwise the functions the selection overlaps, and otherwise every function in the file.
 
 ## Installation
 
