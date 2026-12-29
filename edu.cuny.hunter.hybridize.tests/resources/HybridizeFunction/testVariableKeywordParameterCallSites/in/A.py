@@ -18,6 +18,13 @@ class Holder(tf.Module):
     def method(self, x, **kwargs):
         return tf.matmul(x, x)
 
+    # A method's call sites reach its slot as a function's do: withheld.
+    def extra_method(self, x, **kwargs):
+        return tf.matmul(x, x)
+
+    def unpacked_method(self, x, **kwargs):
+        return tf.matmul(x, x)
+
 
 # A keyword no named parameter takes reaches the slot: withheld.
 def extra(x, **kwargs):
@@ -51,6 +58,8 @@ plain(tf.ones((2, 2)))
 plain(x=tf.ones((2, 2)))
 named(tf.ones((2, 2)), y=tf.ones((2, 2)))
 Holder().method(tf.ones((2, 2)))
+Holder().extra_method(tf.ones((2, 2)), flag=True)
+Holder().unpacked_method(tf.ones((2, 2)), **options)
 extra(tf.ones((2, 2)), flag=True)
 unpacked(tf.ones((2, 2)), **options)
 null_named(tf.ones((2, 2)), **options)

@@ -14915,7 +14915,7 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertNotEquals("So the slot withholds nothing.", Optional.of(InferenceResult.AbsenceReason.VARIABLE_KEYWORD_PARAMETER),
 				named.getInferredInputSignatureAbsenceReason());
 
-		for (String name : List.of("extra", "unpacked", "null_named")) {
+		for (String name : List.of("extra", "unpacked", "null_named", "Holder.extra_method", "Holder.unpacked_method")) {
 			Function function = findFunction(functions, name);
 
 			assertTrue("A call site reaches `" + name + "`'s rest-keyword slot.", function.mayReceiveVariableKeywordArgument());
