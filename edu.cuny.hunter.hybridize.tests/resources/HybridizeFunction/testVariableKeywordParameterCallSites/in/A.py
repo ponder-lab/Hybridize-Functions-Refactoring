@@ -40,7 +40,7 @@ def supplied_unreached(x, **kwargs):
     return tf.matmul(x, x)
 
 
-options = {"a": 1}
+options = {"a": tf.ones((2, 2))}
 
 plain(tf.ones((2, 2)))
 plain(x=tf.ones((2, 2)))
