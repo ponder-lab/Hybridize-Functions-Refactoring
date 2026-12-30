@@ -21,7 +21,6 @@ import com.ibm.wala.cast.python.ml.client.TensorFlowApis;
 import com.ibm.wala.cast.python.ssa.PythonInvokeInstruction;
 import com.ibm.wala.cast.python.ssa.PythonPropertyRead;
 import com.ibm.wala.cast.python.ssa.PythonPropertyWrite;
-import com.ibm.wala.cast.python.types.PythonTypes;
 import com.ibm.wala.ipa.callgraph.CGNode;
 import com.ibm.wala.ipa.callgraph.CallGraph;
 import com.ibm.wala.ipa.callgraph.propagation.InstanceKey;
@@ -32,10 +31,8 @@ import com.ibm.wala.ssa.ReflectiveMemberAccess;
 import com.ibm.wala.ssa.SSABinaryOpInstruction;
 import com.ibm.wala.ssa.SSAConditionalBranchInstruction;
 import com.ibm.wala.ssa.SSAInstruction;
-import com.ibm.wala.ssa.SSANewInstruction;
 import com.ibm.wala.ssa.SSAReturnInstruction;
 import com.ibm.wala.ssa.SSAUnaryOpInstruction;
-import com.ibm.wala.types.TypeReference;
 import com.ibm.wala.util.collections.Pair;
 
 /**
@@ -56,10 +53,10 @@ import com.ibm.wala.util.collections.Pair;
  * Sinks are the enumerated consumption sites observed in the corpus (extensible by adding a constant and a membership entry; a new sink is
  * not a new {@link PreconditionFailure}): a weight shape passed to {@code add_weight} in a layer's {@code build}, a
  * {@code tf.reshape}/{@code tf.range} target, {@code tf.image.resize}'s {@code size}, any NumPy call's argument (issues 882 and 1062),
- * integer arithmetic over a dimension, and a slice bound (where a wildcard's {@code None} silently means "to the end" rather than raising).
- * Element-through-container flow into a reshape target list is followed by coloring the written container ({@link PythonPropertyWrite}).
- * Iterating the shape vector itself is a rank-only surface like {@code len} (issue 882): it raises on an unknown rank and tolerates a known
- * one.
+ * integer arithmetic over a dimension, a slice bound (where a wildcard's {@code None} silently means "to the end" rather than raising), and
+ * a subscript key (where NumPy and TensorFlow silently take {@code None} as a new axis). Element-through-container flow into a reshape
+ * target list is followed by coloring the written container ({@link PythonPropertyWrite}). Iterating the shape vector itself is a rank-only
+ * surface like {@code len} (issue 882): it raises on an unknown rank and tolerates a known one.
  * <p>
  * Keras lazy-{@code build} reachability: a layer's {@code build} runs in {@code __call__}, before {@code call} and outside its signature,
  * on the shape of the input the layer's caller passes. A wildcard in {@code call}'s own signature therefore never reaches the layer's own
@@ -605,13 +602,14 @@ class StaticShapeReadAnalysis {
 					}
 				}
 
-				// A shape-tainted slice object keying a subscript bounds it: the slice-bound sink of issue 811, for the key a store into
-				// a slice passes to `__setitem__` (wala/ML#1130). `x[:d] = v` lowers to a subscript write keyed by a slice object whose
-				// `stop` field holds `d`, and the field write colors the object (below). Under a wildcard the bound is None, and the
-				// store silently writes to the end, as a slice read does. An extended slice's key, `x[:, :d] = v`, is a tuple holding
-				// the slice object, which the same write colors. The key's color stops here: a subscript's result is no dimension.
+				// A shape-tainted key of a subscript is a sink. Under a wildcard the key is, or holds, None, which no receiver takes as
+				// the integer it was: NumPy and TensorFlow take None in an index as a new axis, a list raises, and a dictionary looks up
+				// another key. Nothing need raise, so the subscript silently computes something else. The key is the dimension itself
+				// (`m[d]`, issue 1386), a tuple holding it (`m[d, 0]`, `m[d, :] = v`), or a slice object bounded by it (`m[:d] = v`,
+				// issue 811), the key a store into a slice passes to `__setitem__` (wala/ML#1130). A write into a tuple or a slice
+				// object colors it (below). The key's color stops here: a subscript's result is no dimension.
 				if (use instanceof ReflectiveMemberAccess access && access.getMemberRef() == valueNumber && !valueColored
-						&& shapeDescriptors.containsKey(valueNumber) && isSliceKey(defUse, valueNumber, shapeDescriptors)) {
+						&& shapeDescriptors.containsKey(valueNumber)) {
 					reads.add(shapeDescriptors.get(valueNumber));
 					continue;
 				}
@@ -879,8 +877,9 @@ class StaticShapeReadAnalysis {
 
 			// A statically-read dimension flowing into a slice BOUND is a sink: under a wildcard the bound is None, and `[:None]`
 			// silently means "to the end", the DynamicPositionEmbedding misbehavior of issue 811, so this consumption must decline
-			// even though it never raises.
-			for (int j = 2; j < Math.min(invoke.getNumberOfUses(), 5); j++)
+			// even though it never raises. An extended slice read, `m[d, :]`, passes each of its keys after the receiver, so a
+			// dimension there is an index, which None turns into a new axis (issue 1386): a sink in any position.
+			for (int j = 2; j < invoke.getNumberOfUses(); j++)
 				if (invoke.getUse(j) == valueNumber) {
 					reads.add(shapeDescriptors.get(valueNumber));
 					return true;
@@ -1146,30 +1145,6 @@ class StaticShapeReadAnalysis {
 			return false;
 
 		return memberName.equals(Util.resolveStringConstant(node, read.getMemberRef(), pointerAnalysis));
-	}
-
-	/**
-	 * True iff {@code key} is a slice object, an allocation of Python's {@code slice} class, or a tuple holding a shape-tainted one: the
-	 * key a store into a slice ({@code x[a:b] = v}) or an extended slice ({@code x[a, b:c] = v}) passes to {@code __setitem__}.
-	 */
-	private static boolean isSliceKey(DefUse defUse, int key, Map<Integer, AxisRead> shapeDescriptors) {
-		if (!(defUse.getDef(key) instanceof SSANewInstruction allocation))
-			return false;
-
-		TypeReference type = allocation.getConcreteType();
-
-		if (type.equals(PythonTypes.slice))
-			return true;
-
-		if (type.equals(PythonTypes.tuple))
-			for (Iterator<SSAInstruction> uses = defUse.getUses(key); uses.hasNext();)
-				if (uses.next() instanceof PythonPropertyWrite write && write.getObjectRef() == key
-						&& shapeDescriptors.containsKey(write.getValue())
-						&& defUse.getDef(write.getValue()) instanceof SSANewInstruction element
-						&& element.getConcreteType().equals(PythonTypes.slice))
-					return true;
-
-		return false;
 	}
 
 	/** True iff {@code invoke} calls the built-in {@code slice} constructor (how a Python {@code x[a:b:c]} subscript is modeled). */
