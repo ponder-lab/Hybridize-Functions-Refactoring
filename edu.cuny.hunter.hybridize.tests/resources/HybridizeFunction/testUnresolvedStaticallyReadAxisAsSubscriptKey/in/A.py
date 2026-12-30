@@ -51,6 +51,37 @@ def store_literal(x):
     return tf.reduce_sum(x) * tf.constant(mask)
 
 
+def read_index_pinned(x):
+    table = np.arange(18, dtype=np.float32).reshape((6, 3))
+    return tf.reduce_sum(x) * tf.constant(table[x.shape[0]])
+
+
+def read_tuple_pinned(x):
+    table = np.arange(18, dtype=np.float32).reshape((6, 3))
+    return tf.reduce_sum(x) * tf.constant(table[x.shape[0], 0])
+
+
+def store_tuple_slice_pinned(x):
+    mask = np.zeros((6, 3), dtype=np.float32)
+    mask[x.shape[0], :] = 1.0
+    return tf.reduce_sum(x) * tf.constant(mask)
+
+
+def read_tuple_slice_pinned(x):
+    table = np.arange(18, dtype=np.float32).reshape((6, 3))
+    return tf.reduce_sum(x) * tf.constant(table[x.shape[0], :])
+
+
+class Recorded:
+    def __init__(self):
+        self.k = 1
+
+    def field_unrelated(self, x):
+        table = np.arange(18, dtype=np.float32).reshape((6, 3))
+        self.n = x.shape[1]
+        return tf.reduce_sum(x) * tf.constant(table[self.k])
+
+
 a = tf.ones((2, 4))
 b = tf.ones((2, 5))
 
@@ -72,3 +103,14 @@ assert float(tf.reduce_sum(read_literal(a))) == 8.0 * 12.0
 assert float(tf.reduce_sum(read_literal(b))) == 10.0 * 12.0
 assert float(tf.reduce_sum(store_literal(a))) == 8.0 * 3.0
 assert float(tf.reduce_sum(store_literal(b))) == 10.0 * 3.0
+assert float(tf.reduce_sum(read_index_pinned(a))) == 8.0 * 21.0
+assert float(tf.reduce_sum(read_index_pinned(b))) == 10.0 * 21.0
+assert float(tf.reduce_sum(read_tuple_pinned(a))) == 8.0 * 6.0
+assert float(tf.reduce_sum(read_tuple_pinned(b))) == 10.0 * 6.0
+assert float(tf.reduce_sum(store_tuple_slice_pinned(a))) == 8.0 * 3.0
+assert float(tf.reduce_sum(store_tuple_slice_pinned(b))) == 10.0 * 3.0
+assert float(tf.reduce_sum(read_tuple_slice_pinned(a))) == 8.0 * 21.0
+assert float(tf.reduce_sum(read_tuple_slice_pinned(b))) == 10.0 * 21.0
+recorded = Recorded()
+assert float(tf.reduce_sum(recorded.field_unrelated(a))) == 8.0 * 12.0
+assert float(tf.reduce_sum(recorded.field_unrelated(b))) == 10.0 * 12.0

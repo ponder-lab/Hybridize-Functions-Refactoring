@@ -14453,7 +14453,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * differently, so each has its own function. The key is the axis itself in {@code store_index} and {@code read_index}, a tuple holding
 	 * it in {@code store_tuple}, {@code store_tuple_slice} and {@code read_tuple}, and a key of the {@code slice} builtin's call, which an
 	 * extended slice read lowers to, in {@code read_tuple_slice} and {@code read_last_of_four}, the latter past the three positions a
-	 * slice's bounds take. {@code read_literal} and {@code store_literal} subscript by literals and read no axis.
+	 * slice's bounds take. {@code read_literal} and {@code store_literal} subscript by literals and read no axis. The {@code _pinned} forms
+	 * key by {@code x.shape[0]}, which every call pins, so their signatures are not withheld.
 	 */
 	@Test
 	public void testUnresolvedStaticallyReadAxisAsSubscriptKey() throws Exception {
@@ -14486,6 +14487,23 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 					Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES),
 					function.getInferredInputSignatureAbsenceReason());
 		}
+
+		// Each call passes the same extent at axis 0, so a key read there is pinned by the signature. Each form keeps that axis rather than
+		// losing it on the way to the sink, which would withhold the signature for the wildcard at axis 1.
+		List<String> pinned = List.of("read_index_pinned", "read_tuple_pinned", "store_tuple_slice_pinned", "read_tuple_slice_pinned");
+		List<String> pinnedUnresolved = new ArrayList<>();
+
+		for (String name : pinned)
+			if (!Boolean.FALSE.equals(getFunction(name).getHasUnresolvedStaticallyReadAxes()))
+				pinnedUnresolved.add(name);
+
+		assertEquals("Each subscript is keyed by `x.shape[0]`, which the signature pins.", List.of(), pinnedUnresolved);
+
+		// TODO: `field_unrelated` stores `x.shape[1]` in `self.n` and keys its read by `self.k`, which holds no dimension. The write taints
+		// the whole receiver, so `self.k` is taken as the axis too:
+		// https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1420.
+		assertTrue("`field_unrelated`'s key is taken as the axis stored in another attribute.",
+				getFunction("Recorded.field_unrelated").getHasUnresolvedStaticallyReadAxes());
 	}
 
 	/**
