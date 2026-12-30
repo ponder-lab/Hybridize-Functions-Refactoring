@@ -1,0 +1,74 @@
+import numpy as np
+import tensorflow as tf
+
+
+def store_index(x):
+    mask = np.zeros((6, 3), dtype=np.float32)
+    mask[x.shape[1]] = 1.0
+    return tf.reduce_sum(x) * tf.constant(mask)
+
+
+def read_index(x):
+    table = np.arange(18, dtype=np.float32).reshape((6, 3))
+    return tf.reduce_sum(x) * tf.constant(table[x.shape[1]])
+
+
+def store_tuple(x):
+    mask = np.zeros((6, 3), dtype=np.float32)
+    mask[x.shape[1], 0] = 1.0
+    return tf.reduce_sum(x) * tf.constant(mask)
+
+
+def store_tuple_slice(x):
+    mask = np.zeros((6, 3), dtype=np.float32)
+    mask[x.shape[1], :] = 1.0
+    return tf.reduce_sum(x) * tf.constant(mask)
+
+
+def read_tuple(x):
+    table = np.arange(18, dtype=np.float32).reshape((6, 3))
+    return tf.reduce_sum(x) * tf.constant(table[x.shape[1], 0])
+
+
+def read_tuple_slice(x):
+    table = np.arange(18, dtype=np.float32).reshape((6, 3))
+    return tf.reduce_sum(x) * tf.constant(table[x.shape[1], :])
+
+
+def read_last_of_four(x):
+    table = np.arange(48, dtype=np.float32).reshape((2, 2, 2, 6))
+    return tf.reduce_sum(x) * tf.constant(table[:, :, :, x.shape[1]])
+
+
+def read_literal(x):
+    table = np.arange(18, dtype=np.float32).reshape((6, 3))
+    return tf.reduce_sum(x) * tf.constant(table[1])
+
+
+def store_literal(x):
+    mask = np.zeros((6, 3), dtype=np.float32)
+    mask[1, :] = 1.0
+    return tf.reduce_sum(x) * tf.constant(mask)
+
+
+a = tf.ones((2, 4))
+b = tf.ones((2, 5))
+
+assert float(tf.reduce_sum(store_index(a))) == 8.0 * 3.0
+assert float(tf.reduce_sum(store_index(b))) == 10.0 * 3.0
+assert float(tf.reduce_sum(read_index(a))) == 8.0 * 39.0
+assert float(tf.reduce_sum(read_index(b))) == 10.0 * 48.0
+assert float(tf.reduce_sum(store_tuple(a))) == 8.0
+assert float(tf.reduce_sum(store_tuple(b))) == 10.0
+assert float(tf.reduce_sum(store_tuple_slice(a))) == 8.0 * 3.0
+assert float(tf.reduce_sum(store_tuple_slice(b))) == 10.0 * 3.0
+assert float(tf.reduce_sum(read_tuple(a))) == 8.0 * 12.0
+assert float(tf.reduce_sum(read_tuple(b))) == 10.0 * 15.0
+assert float(tf.reduce_sum(read_tuple_slice(a))) == 8.0 * 39.0
+assert float(tf.reduce_sum(read_tuple_slice(b))) == 10.0 * 48.0
+assert float(tf.reduce_sum(read_last_of_four(a))) == 8.0 * 200.0
+assert float(tf.reduce_sum(read_last_of_four(b))) == 10.0 * 208.0
+assert float(tf.reduce_sum(read_literal(a))) == 8.0 * 12.0
+assert float(tf.reduce_sum(read_literal(b))) == 10.0 * 12.0
+assert float(tf.reduce_sum(store_literal(a))) == 8.0 * 3.0
+assert float(tf.reduce_sum(store_literal(b))) == 10.0 * 3.0

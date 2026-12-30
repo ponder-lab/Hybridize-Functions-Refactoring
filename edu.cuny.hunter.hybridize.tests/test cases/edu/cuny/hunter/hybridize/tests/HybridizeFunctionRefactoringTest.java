@@ -14443,12 +14443,49 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertNotEquals("So `store_constant`'s signature is not withheld for a statically-read axis.",
 				Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES),
 				storeConstant.getInferredInputSignatureAbsenceReason());
+	}
 
-		// TODO: `store_indexed`'s store is keyed by a tuple holding `x.shape[1]` as an index, not as a slice bound, so it is no slice-bound
-		// sink. Under a wildcard the index is None, which NumPy takes as a new axis, so the store silently writes every row:
-		// https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1386.
-		assertFalse("`store_indexed` indexes its store by `x.shape[1]`, which bounds no slice.",
-				getFunction("store_indexed").getHasUnresolvedStaticallyReadAxes());
+	/**
+	 * Pins the unresolved statically-read-axis condition (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/811) for a
+	 * statically-read axis used as a subscript key (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1386). Under a
+	 * wildcard at axis 1, {@code x.shape[1]} is {@code None}, which NumPy takes in an index as a new axis, so each subscript silently
+	 * computes something else: {@code mask[None] = 1.0} fills every row, and {@code table[None]} reads the whole table. Each form lowers
+	 * differently, so each has its own function. The key is the axis itself in {@code store_index} and {@code read_index}, a tuple holding
+	 * it in {@code store_tuple}, {@code store_tuple_slice} and {@code read_tuple}, and a key of the {@code slice} builtin's call, which an
+	 * extended slice read lowers to, in {@code read_tuple_slice} and {@code read_last_of_four}, the latter past the three positions a
+	 * slice's bounds take. {@code read_literal} and {@code store_literal} subscript by literals and read no axis.
+	 */
+	@Test
+	public void testUnresolvedStaticallyReadAxisAsSubscriptKey() throws Exception {
+		this.setInferInputSignatures(true);
+
+		// Each subscript is checked before any assertion, so a failure names every form that lost its sink rather than only the first.
+		List<String> subscripts = List.of("store_index", "read_index", "store_tuple", "store_tuple_slice", "read_tuple", "read_tuple_slice",
+				"read_last_of_four");
+		List<String> unflagged = new ArrayList<>();
+		List<String> notWithheld = new ArrayList<>();
+
+		for (String name : subscripts) {
+			Function function = getFunction(name);
+
+			if (!Boolean.TRUE.equals(function.getHasUnresolvedStaticallyReadAxes()))
+				unflagged.add(name);
+
+			if (!Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES)
+					.equals(function.getInferredInputSignatureAbsenceReason()))
+				notWithheld.add(name);
+		}
+
+		assertEquals("Each subscript is keyed by `x.shape[1]`, which a wildcard makes None.", List.of(), unflagged);
+		assertEquals("So each subscript's signature is withheld.", List.of(), notWithheld);
+
+		for (String name : List.of("read_literal", "store_literal")) {
+			Function function = getFunction(name);
+			assertFalse("`" + name + "` subscripts by literals and reads no axis.", function.getHasUnresolvedStaticallyReadAxes());
+			assertNotEquals("So `" + name + "`'s signature is not withheld for a statically-read axis.",
+					Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES),
+					function.getInferredInputSignatureAbsenceReason());
+		}
 	}
 
 	/**
