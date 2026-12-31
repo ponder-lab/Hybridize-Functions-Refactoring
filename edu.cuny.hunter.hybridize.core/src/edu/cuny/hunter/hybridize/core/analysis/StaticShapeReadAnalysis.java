@@ -1183,7 +1183,8 @@ class StaticShapeReadAnalysis {
 	 * @return True iff {@code value} is a loop's element.
 	 */
 	private static boolean isLoopElement(int value, DefUse defUse) {
-		return defUse.getDef(value) instanceof AstPropertyRead read && defUse.getDef(read.getMemberRef()) instanceof EachElementGetInstruction;
+		return defUse.getDef(value) instanceof AstPropertyRead read
+				&& defUse.getDef(read.getMemberRef()) instanceof EachElementGetInstruction;
 	}
 
 	/**

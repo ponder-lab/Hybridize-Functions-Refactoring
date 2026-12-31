@@ -14455,9 +14455,10 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * extended slice read lowers to, in {@code read_tuple_slice} and {@code read_last_of_four}, the latter past the three positions a
 	 * slice's bounds take. {@code read_literal} and {@code store_literal} subscript by literals and read no axis. The {@code _pinned} forms
 	 * key by {@code x.shape[0]}, which every call pins, so their signatures are not withheld. The {@code enumerate} forms iterate a shape
-	 * whose axis 0 every call varies. Their index is a count, never None, so keying by it reads no axis, unpacked ({@code enumerate_index}),
-	 * subscripted ({@code enumerate_tuple_index}) or counted from {@code start} ({@code enumerate_start}), nor does keying the
-	 * {@code tf.shape} fallback by it ({@code dynamic_fallback}). The element paired with it may be any axis ({@code enumerate_element}).
+	 * whose axis 0 every call varies. Their index is a count, never None, so keying by it reads no axis, unpacked
+	 * ({@code enumerate_index}), subscripted ({@code enumerate_tuple_index}) or counted from {@code start} ({@code enumerate_start}), nor
+	 * does keying the {@code tf.shape} fallback by it ({@code dynamic_fallback}). The element paired with it may be any axis
+	 * ({@code enumerate_element}).
 	 */
 	@Test
 	public void testUnresolvedStaticallyReadAxisAsSubscriptKey() throws Exception {
@@ -14502,8 +14503,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 		assertEquals("Each subscript is keyed by `x.shape[0]`, which the signature pins.", List.of(), pinnedUnresolved);
 
-		// Each call of the `enumerate` forms passes the same extent at axis 1 and a different one at axis 0. An `enumerate` index is a count,
-		// never None, so keying by it, unpacked, subscripted or counted from `start`, reads no axis. Neither does the fallback to
+		// Each call of the `enumerate` forms passes the same extent at axis 1 and a different one at axis 0. An `enumerate` index is a
+		// count, never None, so keying by it, unpacked, subscripted or counted from `start`, reads no axis. Neither does the fallback to
 		// `tf.shape` the index keys in `dynamic_fallback`, which reads a dimension at run time.
 		List<String> counted = List.of("enumerate_index", "enumerate_tuple_index", "enumerate_start", "dynamic_fallback");
 		List<String> countedUnresolved = new ArrayList<>();
@@ -14516,7 +14517,8 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 
 		// The element an `enumerate` pairs with its index may be any axis, here the one each call varies, not the axis its position in the
 		// pair names.
-		assertTrue("`enumerate_element`'s key is an axis, any of them.", getFunction("enumerate_element").getHasUnresolvedStaticallyReadAxes());
+		assertTrue("`enumerate_element`'s key is an axis, any of them.",
+				getFunction("enumerate_element").getHasUnresolvedStaticallyReadAxes());
 
 		// TODO: `field_unrelated` stores `x.shape[1]` in `self.n` and keys its read by `self.k`, which holds no dimension. The write taints
 		// the whole receiver, so `self.k` is taken as the axis too:
