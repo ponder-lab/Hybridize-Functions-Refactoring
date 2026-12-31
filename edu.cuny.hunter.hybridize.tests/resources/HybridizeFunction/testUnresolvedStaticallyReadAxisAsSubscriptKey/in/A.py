@@ -82,6 +82,50 @@ class Recorded:
         return tf.reduce_sum(x) * tf.constant(table[self.k])
 
 
+def enumerate_index(z):
+    table = np.arange(18, dtype=np.float32).reshape((6, 3))
+    total = 0.0
+    for i, d in enumerate(z.shape):
+        total += table[i, 0]
+    return tf.reduce_sum(z) * total
+
+
+def enumerate_tuple_index(z):
+    table = np.arange(18, dtype=np.float32).reshape((6, 3))
+    total = 0.0
+    for t in enumerate(z.shape):
+        total += table[t[0], 0]
+    return tf.reduce_sum(z) * total
+
+
+def enumerate_start(z):
+    table = np.arange(18, dtype=np.float32).reshape((6, 3))
+    total = 0.0
+    for i, d in enumerate(z.shape, start=1):
+        total += table[i, 0]
+    return tf.reduce_sum(z) * total
+
+
+def enumerate_element(z):
+    table = np.arange(18, dtype=np.float32).reshape((6, 3))
+    total = 0.0
+    for i, d in enumerate(z.shape):
+        total += table[d, 0]
+    return tf.reduce_sum(z) * total
+
+
+def dynamic_fallback(z):
+    dynamic = tf.shape(z)
+    static = z.shape.as_list()
+    dims = []
+    for i, d in enumerate(static):
+        if d is not None:
+            dims.append(d)
+        else:
+            dims.append(dynamic[i])
+    return tf.reduce_sum(z) * tf.cast(tf.reduce_prod(dims), tf.float32)
+
+
 a = tf.ones((2, 4))
 b = tf.ones((2, 5))
 
@@ -111,6 +155,18 @@ assert float(tf.reduce_sum(store_tuple_slice_pinned(a))) == 8.0 * 3.0
 assert float(tf.reduce_sum(store_tuple_slice_pinned(b))) == 10.0 * 3.0
 assert float(tf.reduce_sum(read_tuple_slice_pinned(a))) == 8.0 * 21.0
 assert float(tf.reduce_sum(read_tuple_slice_pinned(b))) == 10.0 * 21.0
+c = tf.ones((2, 3))
+e = tf.ones((4, 3))
+assert float(tf.reduce_sum(enumerate_index(c))) == 18.0
+assert float(tf.reduce_sum(enumerate_index(e))) == 36.0
+assert float(tf.reduce_sum(enumerate_tuple_index(c))) == 18.0
+assert float(tf.reduce_sum(enumerate_tuple_index(e))) == 36.0
+assert float(tf.reduce_sum(enumerate_start(c))) == 54.0
+assert float(tf.reduce_sum(enumerate_start(e))) == 108.0
+assert float(tf.reduce_sum(enumerate_element(c))) == 90.0
+assert float(tf.reduce_sum(enumerate_element(e))) == 252.0
+assert float(tf.reduce_sum(dynamic_fallback(c))) == 36.0
+assert float(tf.reduce_sum(dynamic_fallback(e))) == 144.0
 recorded = Recorded()
 assert float(tf.reduce_sum(recorded.field_unrelated(a))) == 8.0 * 12.0
 assert float(tf.reduce_sum(recorded.field_unrelated(b))) == 10.0 * 12.0
