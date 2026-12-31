@@ -16969,8 +16969,9 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * over an element, {@code sized} over {@code tf.size(x)}, {@code ranked} over {@code tf.rank(x)}, and {@code through_helper} over a
 	 * slice of what {@code dims} returns, {@code tf.shape(t)}. {@code merged_into_list} writes into a list a value that is either an
 	 * element of {@code tf.shape(x)} or its other parameter, which is a tensor in a trace however it merges with the element, and takes
-	 * NumPy over the list. The controls stay permitted: {@code attribute_sliced} takes NumPy over a slice of {@code x.shape}, a
-	 * {@code TensorShape} static in a trace that sees a static shape, and {@code through_patcher} over a slice of BERT's
+	 * NumPy over the list. {@code merged_after_read} does the same with an element of its own parameter, read before the shape op, so the
+	 * walk reaches the merge from the shape op first. The controls stay permitted: {@code attribute_sliced} takes NumPy over a slice of
+	 * {@code x.shape}, a {@code TensorShape} static in a trace that sees a static shape, and {@code through_patcher} over a slice of BERT's
 	 * {@code get_shape_list}, which writes {@code tf.shape(t)[i]} into {@code t.shape.as_list()} only at a dimension whose static extent is
 	 * None, so the list's shape color still decides the verdict. {@code through_slice_patcher} patches the same way with a slice of
 	 * {@code tf.shape(t)}.
@@ -16980,13 +16981,15 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		// Each function is checked before any assertion, so a failure names every form that lost its sink rather than only the first.
 		List<String> unflagged = new ArrayList<>();
 
-		for (String name : List.of("shape_sliced", "shape_element", "sized", "ranked", "through_helper", "merged_into_list"))
+		for (String name : List.of("shape_sliced", "shape_element", "sized", "ranked", "through_helper", "merged_into_list",
+				"merged_after_read"))
 			if (!getFunction(name).getHasNumpyCallsOnParameters())
 				unflagged.add(name);
 
 		assertEquals("Each function takes NumPy over a shape op's result, a tensor in a trace.", List.of(), unflagged);
 
-		for (String name : List.of("shape_sliced", "shape_element", "sized", "ranked", "through_helper", "merged_into_list"))
+		for (String name : List.of("shape_sliced", "shape_element", "sized", "ranked", "through_helper", "merged_into_list",
+				"merged_after_read"))
 			assertNotNull("`" + name + "` fails with HAS_NUMPY_CALLS_ON_PARAMETERS.", getFunction(name).getStatus()
 					.getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_NUMPY_CALLS_ON_PARAMETERS.getCode()));
 

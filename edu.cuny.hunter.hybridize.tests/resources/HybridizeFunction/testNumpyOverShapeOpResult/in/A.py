@@ -66,6 +66,16 @@ def merged_into_list(x, extent):
     return x * np.prod(dims)
 
 
+def merged_after_read(x):
+    dims = [1, 1]
+    first = x[0, 0]
+    leading = tf.shape(x)[0]
+    if len(dims) > 1:
+        leading = first
+    dims[0] = leading
+    return x * np.prod(dims)
+
+
 def attribute_sliced(x):
     return tf.reshape(x, [np.prod(x.shape[:1]), -1])
 
@@ -80,4 +90,5 @@ assert through_helper(m).shape == (3, 4)
 assert through_patcher(m).shape == (3, 4)
 assert through_slice_patcher(m).shape == (3, 4)
 assert float(tf.reduce_sum(merged_into_list(m, 2))) == 24.0
+assert float(tf.reduce_sum(merged_after_read(m))) == 12.0
 assert attribute_sliced(m).shape == (3, 4)
