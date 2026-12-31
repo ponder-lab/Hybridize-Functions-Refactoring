@@ -981,6 +981,16 @@ class NumpyParameterFlowAnalysis {
 						continue;
 					}
 
+					// A call of a method read off shape metadata, such as `t.shape.as_list()`, returns shape metadata: the bound method
+					// carries the receiver's shape color, which the call forwards to its result. Without it, the list BERT's
+					// `get_shape_list` patches would carry no color, and the container decision below would take it as holding a tensor
+					// (issue 1377).
+					if (!valueColored && invoke.getUse(0) == valueNumber && shapeTainted.contains(valueNumber)) {
+						for (int d = 0; d < invoke.getNumberOfDefs(); d++)
+							colorShape(invoke.getDef(d), valueTainted, shapeTainted, worklist);
+						continue;
+					}
+
 					// Cross into user-defined callees, carrying each tainted argument's color to the corresponding parameter slot.
 					Set<Integer> valueSlots = new TreeSet<>();
 					Set<Integer> shapeSlots = new TreeSet<>();
