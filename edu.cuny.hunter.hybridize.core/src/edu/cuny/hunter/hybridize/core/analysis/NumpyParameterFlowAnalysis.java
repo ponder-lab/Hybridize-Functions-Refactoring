@@ -108,11 +108,14 @@ class NumpyParameterFlowAnalysis {
 	 * a function crashes on first call when hybridized. The gate is an SSA def-use taint slice rather than a points-to intersection: a
 	 * points-to-keyed gate silently passes a crasher under any modeling gap that empties a points-to set, and this precondition exists
 	 * precisely to hold while upstream modeling is in motion. A {@code dtype} read launders taint (the element type is a trace-time
-	 * constant); a {@code shape} read (or {@code tf.shape}/{@code get_shape_list}) yields shape metadata, over which numpy is declined only
-	 * when a covered dimension is provably dynamic, decided per-dimension from the source tensor's inferred {@link TensorType} (the
-	 * per-dimension shape-aware verdict of https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/747), with the shape's
-	 * provenance propagated across call boundaries so staticness resolves interprocedurally
-	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/756). A value stored into a container or an object (a tuple,
+	 * constant); a {@code shape} read (or {@code get_shape_list}) yields shape metadata, over which numpy is declined only when a covered
+	 * dimension is provably dynamic, decided per-dimension from the source tensor's inferred {@link TensorType} (the per-dimension
+	 * shape-aware verdict of https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/747), with the shape's provenance
+	 * propagated across call boundaries so staticness resolves interprocedurally
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/756). A {@code tf.shape}, {@code tf.size} or {@code tf.rank}
+	 * result, unlike the {@code shape} attribute, is a tensor in a trace whatever the argument's static shape, so NumPy over it, its slices
+	 * or its elements is declined, though one written into a container leaves the container's color
+	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1377). A value stored into a container or an object (a tuple,
 	 * list, or dict element, a subscript store, or an attribute store) taints the whole object, so its reads and the calls it is passed to
 	 * are followed. An attribute store thus taints the object's other attributes too, including those of {@code self}. Tainting only the
 	 * stored attribute waits for the engine to report the store's kind rather than this analysis decoding it: the engine marks a subscript
@@ -655,18 +658,17 @@ class NumpyParameterFlowAnalysis {
 	/**
 	 * Worklist taint propagation over {@code node}'s def-use chains, tracking two taint colors. A <em>value</em> taint marks the tensor
 	 * value itself, over which numpy always raises under {@code tf.function} tracing (a sink, decline). A <em>shape</em> taint marks a
-	 * value derived from a tensor's shape (via {@code .shape}/{@code .shape.as_list()}, {@code tf.shape}/{@code size}/{@code rank}, or a
-	 * user-defined shape extractor such as {@code get_shape_list}); it carries a {@link ShapeDescriptor} identifying the source tensor and
-	 * the dimensions it covers, narrowed as the shape vector is sliced ({@code [-k:]}, with the bound resolved via the pointer analysis).
-	 * numpy over a shape-tainted argument is declined only when a covered dimension is provably dynamic in the source tensor's
-	 * {@link TensorType} ({@link #numpyOverShapeStaticness}); only a provably-dynamic covered dimension is a sink, and a proven-static
-	 * shape is collected among the result's static reads, which are safe only where the emitted input signature keeps them static (issue
-	 * 1372). The descriptor crosses call boundaries with the taint
-	 * (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/756): a shape-tainted argument seeds its descriptor onto the
-	 * callee's parameter ({@code shapeDescriptorSeed}), and a callee returning a tracked shape carries its (possibly slice-narrowed)
-	 * descriptor back to the call-site result, so staticness resolves in whichever frame the sink sits. An unprovable shape - a ⊤ type or
-	 * untracked/ambiguous provenance - is permitted, favoring precision. The sound decline-unless-provably-static variant is tracked on
-	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/751; see
+	 * value derived from a tensor's shape (via {@code .shape}/{@code .shape.as_list()} or a user-defined shape extractor such as
+	 * {@code get_shape_list}); it carries a {@link ShapeDescriptor} identifying the source tensor and the dimensions it covers, narrowed as
+	 * the shape vector is sliced ({@code [-k:]}, with the bound resolved via the pointer analysis). numpy over a shape-tainted argument is
+	 * declined only when a covered dimension is provably dynamic in the source tensor's {@link TensorType}
+	 * ({@link #numpyOverShapeStaticness}); only a provably-dynamic covered dimension is a sink, and a proven-static shape is collected
+	 * among the result's static reads, which are safe only where the emitted input signature keeps them static (issue 1372). The descriptor
+	 * crosses call boundaries with the taint (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/756): a shape-tainted
+	 * argument seeds its descriptor onto the callee's parameter ({@code shapeDescriptorSeed}), and a callee returning a tracked shape
+	 * carries its (possibly slice-narrowed) descriptor back to the call-site result, so staticness resolves in whichever frame the sink
+	 * sits. An unprovable shape - a ⊤ type or untracked/ambiguous provenance - is permitted, favoring precision. The sound
+	 * decline-unless-provably-static variant is tracked on https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/751; see
 	 * https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/747 for the per-dimension shape-aware verdict.
 	 * <p>
 	 * Call sites are tainted conservatively (a value argument taints the call-site result), which follows a comprehension's
@@ -722,6 +724,9 @@ class NumpyParameterFlowAnalysis {
 		DefUse defUse = node.getDU();
 		Set<Integer> valueTainted = new HashSet<>(valueSeed);
 		Set<Integer> shapeTainted = new HashSet<>(shapeSeed);
+		// The value-tainted values that are tensors only as a shape op's result, its slices or its elements (issue 1377): NumPy over one
+		// raises in a trace like over any tensor, but one written into a container leaves the container's own color.
+		Set<Integer> symbolic = new HashSet<>();
 		// For each shape-tainted value, the tensor+dimensions its shape came from (absent = shape-derived but provenance lost). Seeded
 		// interprocedurally: a shape-tainted argument's descriptor arrives on the corresponding parameter (issue 756).
 		Map<Integer, ShapeDescriptor> shapeDescriptors = new HashMap<>(shapeDescriptorSeed);
@@ -733,9 +738,9 @@ class NumpyParameterFlowAnalysis {
 		Map<Pair<String, String>, ShapeDescriptor> lexicalShapes = new HashMap<>(lexicalShapeSeed);
 
 		for (Pair<String, String> name : lexicalValues)
-			colorLexicalReads(ir, name, true, null, valueTainted, shapeTainted, shapeDescriptors, worklist);
+			colorLexicalReads(ir, name, true, null, valueTainted, shapeTainted, symbolic, shapeDescriptors, worklist);
 
-		lexicalShapes.forEach((name, descriptor) -> colorLexicalReads(ir, name, false, descriptor, valueTainted, shapeTainted,
+		lexicalShapes.forEach((name, descriptor) -> colorLexicalReads(ir, name, false, descriptor, valueTainted, shapeTainted, symbolic,
 				shapeDescriptors, worklist));
 
 		boolean sink = false;
@@ -782,7 +787,7 @@ class NumpyParameterFlowAnalysis {
 								valueEscapes = true;
 
 								for (int d = 0; d < invoke.getNumberOfDefs(); d++)
-									colorValue(invoke.getDef(d), valueTainted, shapeTainted, worklist);
+									colorValue(invoke.getDef(d), valueTainted, shapeTainted, symbolic, worklist);
 							}
 						}
 					}
@@ -809,6 +814,7 @@ class NumpyParameterFlowAnalysis {
 
 			int valueNumber = worklist.pop();
 			boolean valueColored = valueTainted.contains(valueNumber);
+			boolean symbolicColored = symbolic.contains(valueNumber);
 
 			// The two colors are disjoint by construction: colorValue() evicts the value from shapeTainted, and colorShape() and
 			// colorShapeFrom() both decline a value already in valueTainted. The two slice branches below partition on exactly this,
@@ -830,11 +836,13 @@ class NumpyParameterFlowAnalysis {
 								lexicalShapes.remove(name);
 
 								if (lexicalValues.add(name))
-									colorLexicalReads(ir, name, true, null, valueTainted, shapeTainted, shapeDescriptors, worklist);
+									colorLexicalReads(ir, name, true, null, valueTainted, shapeTainted, symbolic, shapeDescriptors,
+											worklist);
 							} else if (!lexicalValues.contains(name) && !lexicalShapes.containsKey(name)) {
 								ShapeDescriptor descriptor = shapeDescriptors.get(valueNumber);
 								lexicalShapes.put(name, descriptor);
-								colorLexicalReads(ir, name, false, descriptor, valueTainted, shapeTainted, shapeDescriptors, worklist);
+								colorLexicalReads(ir, name, false, descriptor, valueTainted, shapeTainted, symbolic, shapeDescriptors,
+										worklist);
 							}
 						}
 
@@ -894,7 +902,10 @@ class NumpyParameterFlowAnalysis {
 					if (valueColored && invokesSliceBuiltin(invoke, defUse) && invoke.getNumberOfUses() > 1
 							&& invoke.getUse(1) == valueNumber) {
 						for (int d = 0; d < invoke.getNumberOfDefs(); d++)
-							colorValue(invoke.getDef(d), valueTainted, shapeTainted, worklist);
+							if (symbolicColored)
+								colorSymbolic(invoke.getDef(d), valueTainted, shapeTainted, symbolic, worklist);
+							else
+								colorValue(invoke.getDef(d), valueTainted, shapeTainted, symbolic, worklist);
 
 						continue;
 					}
@@ -924,15 +935,12 @@ class NumpyParameterFlowAnalysis {
 					if (valueColored && invokesSliceBuiltin(invoke, defUse) && this.isIntegerOnly(node, valueNumber, defUse))
 						continue;
 
-					// tf.shape/size/rank consume a tensor and return shape metadata covering every dimension of the argument tensor.
+					// tf.shape/size/rank consume a tensor without its value escaping, but each returns a tensor, which a trace cannot give
+					// NumPy whatever the argument's static shape (issue 1377). Unlike the `shape` attribute, a `TensorShape`, the result is
+					// no shape metadata whose staticness decides the verdict.
 					if (this.invokesShapeMetadataOp(node, invoke, defUse)) {
-						ShapeDescriptor descriptor = invoke.getNumberOfUses() > 1 ? describeShapeOf(node, invoke.getUse(1)) : null;
-
 						for (int d = 0; d < invoke.getNumberOfDefs(); d++)
-							if (descriptor != null)
-								colorShapeFrom(invoke.getDef(d), descriptor, valueTainted, shapeTainted, shapeDescriptors, worklist);
-							else
-								colorShape(invoke.getDef(d), valueTainted, shapeTainted, worklist);
+							colorSymbolic(invoke.getDef(d), valueTainted, shapeTainted, symbolic, worklist);
 						continue;
 					}
 
@@ -1051,7 +1059,7 @@ class NumpyParameterFlowAnalysis {
 						int def = invoke.getDef(d);
 
 						if (resultValue)
-							colorValue(def, valueTainted, shapeTainted, worklist);
+							colorValue(def, valueTainted, shapeTainted, symbolic, worklist);
 						else if (resultShape)
 							if (resultDescriptor != null)
 								colorShapeFrom(def, resultDescriptor, valueTainted, shapeTainted, shapeDescriptors, worklist);
@@ -1090,25 +1098,33 @@ class NumpyParameterFlowAnalysis {
 				// carry no provenance, and numpy over a shape without provenance is permitted at every sink (issue 751), so it would add no
 				// decline, while a returned untracked shape drops the descriptor the node's other returns carry (issue 756), which could
 				// lose one.
+				// A shape op's result, a slice or an element of it, written into a container leaves the container's color (issue 1377). It
+				// patches a dimension whose static extent is unknown, as in BERT's `get_shape_list`, which writes `tf.shape(t)[i]` into
+				// `t.shape.as_list()` only where the static extent is None, so the container's shape color already declines NumPy over
+				// that dimension. Without branch sensitivity, taking the write as a value would decline NumPy over every dimension of the
+				// container, though the write happens only at the dimensions the shape color declines.
 				if (use instanceof AstPropertyWrite write && write.getValue() == valueNumber) {
-					if (valueColored) {
+					if (valueColored && !symbolicColored) {
 						valueEscapes = true;
-						colorValue(write.getObjectRef(), valueTainted, shapeTainted, worklist);
+						colorValue(write.getObjectRef(), valueTainted, shapeTainted, symbolic, worklist);
 					}
 
 					continue;
 				}
 
 				// Any other instruction is a non-shape use: a value-tainted operand escapes (its value flows onward), and the definitions
-				// inherit the color (value dominates).
-				if (valueColored)
+				// inherit the color (value dominates). A shape op's result consumed here, such as `tf.shape(t)[i]`, derives another such
+				// value and is no escape of the argument's value (issue 1377).
+				if (valueColored && !symbolicColored)
 					valueEscapes = true;
 
 				for (int d = 0; d < use.getNumberOfDefs(); d++) {
 					int def = use.getDef(d);
 
-					if (valueColored)
-						colorValue(def, valueTainted, shapeTainted, worklist);
+					if (symbolicColored)
+						colorSymbolic(def, valueTainted, shapeTainted, symbolic, worklist);
+					else if (valueColored)
+						colorValue(def, valueTainted, shapeTainted, symbolic, worklist);
 					else
 						colorShape(def, valueTainted, shapeTainted, worklist);
 				}
@@ -1146,13 +1162,14 @@ class NumpyParameterFlowAnalysis {
 	 * otherwise with the shape taint, carrying {@code descriptor} when it is tracked.
 	 */
 	private static void colorLexicalReads(IR ir, Pair<String, String> name, boolean value, ShapeDescriptor descriptor,
-			Set<Integer> valueTainted, Set<Integer> shapeTainted, Map<Integer, ShapeDescriptor> shapeDescriptors, Deque<Integer> worklist) {
+			Set<Integer> valueTainted, Set<Integer> shapeTainted, Set<Integer> symbolic, Map<Integer, ShapeDescriptor> shapeDescriptors,
+			Deque<Integer> worklist) {
 		for (SSAInstruction instruction : ir.getInstructions())
 			if (instruction instanceof AstLexicalRead read)
 				for (Access access : read.getAccesses())
 					if (access.getName().equals(name))
 						if (value)
-							colorValue(access.valueNumber(), valueTainted, shapeTainted, worklist);
+							colorValue(access.valueNumber(), valueTainted, shapeTainted, symbolic, worklist);
 						else if (descriptor != null)
 							colorShapeFrom(access.valueNumber(), descriptor, valueTainted, shapeTainted, shapeDescriptors, worklist);
 						else
@@ -1317,12 +1334,31 @@ class NumpyParameterFlowAnalysis {
 				+ (origin == null ? "" : "<" + this.callGraph.getNumber(origin.frame()) + "#" + origin.slot());
 	}
 
-	/** Colors {@code value} with the value taint (which dominates any shape taint) and enqueues it when newly tainted. */
-	private static void colorValue(int value, Set<Integer> valueTainted, Set<Integer> shapeTainted, Deque<Integer> worklist) {
+	/**
+	 * Colors {@code value} with the value taint (which dominates any shape taint) and enqueues it when newly tainted, or when it was a
+	 * shape op's result only, which a value reaching it makes a value like any other (issue 1377).
+	 */
+	private static void colorValue(int value, Set<Integer> valueTainted, Set<Integer> shapeTainted, Set<Integer> symbolic,
+			Deque<Integer> worklist) {
 		shapeTainted.remove(value);
 
-		if (valueTainted.add(value))
+		if (valueTainted.add(value) | symbolic.remove(value))
 			worklist.push(value);
+	}
+
+	/**
+	 * Colors {@code value} as a shape op's result, its slice or its element (issue 1377): a value for NumPy, but no value a container it is
+	 * written into takes. A value already value-tainted keeps its color.
+	 */
+	private static void colorSymbolic(int value, Set<Integer> valueTainted, Set<Integer> shapeTainted, Set<Integer> symbolic,
+			Deque<Integer> worklist) {
+		if (valueTainted.contains(value))
+			return;
+
+		shapeTainted.remove(value);
+		valueTainted.add(value);
+		symbolic.add(value);
+		worklist.push(value);
 	}
 
 	/**
