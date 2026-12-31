@@ -15,12 +15,14 @@ import java.util.TreeSet;
 import com.ibm.wala.cast.ir.ssa.AstLexicalAccess.Access;
 import com.ibm.wala.cast.ir.ssa.AstLexicalRead;
 import com.ibm.wala.cast.ir.ssa.AstLexicalWrite;
+import com.ibm.wala.cast.ir.ssa.AstPropertyRead;
 import com.ibm.wala.cast.ir.ssa.EachElementGetInstruction;
 import com.ibm.wala.cast.python.ipa.callgraph.PythonSSAPropagationCallGraphBuilder;
 import com.ibm.wala.cast.python.ml.client.TensorFlowApis;
 import com.ibm.wala.cast.python.ssa.PythonInvokeInstruction;
 import com.ibm.wala.cast.python.ssa.PythonPropertyRead;
 import com.ibm.wala.cast.python.ssa.PythonPropertyWrite;
+import com.ibm.wala.cast.python.types.PythonTypes;
 import com.ibm.wala.ipa.callgraph.CGNode;
 import com.ibm.wala.ipa.callgraph.CallGraph;
 import com.ibm.wala.ipa.callgraph.propagation.InstanceKey;
@@ -588,7 +590,16 @@ class StaticShapeReadAnalysis {
 						AxisRead base = shapeDescriptors.get(valueNumber);
 						AxisRead narrowed;
 
-						if (index == null)
+						// A constant subscript of a loop's element, such as the `i, d` unpacking of `for i, d in enumerate(x.shape)`,
+						// selects a position in the element, not an axis of the shape (issue 1386). Position 0 of an `enumerate` element
+						// is its index, a count that is never None whatever the shape's extents, so it carries no dimension, as the
+						// index of `range(len(x.shape))` carries none. Any other position may be any axis.
+						if (isLoopElement(valueNumber, defUse)) {
+							if (Integer.valueOf(0).equals(index) && this.enumerates(node, valueNumber, defUse))
+								continue;
+
+							narrowed = new AxisRead(base.parameterOrdinals(), null);
+						} else if (index == null)
 							narrowed = new AxisRead(base.parameterOrdinals(), null);
 						else if (base.axes() == null)
 							narrowed = new AxisRead(base.parameterOrdinals(), Set.of(index));
@@ -627,7 +638,8 @@ class StaticShapeReadAnalysis {
 				// Iterating a shape vector (a `for` over `x.shape`) raises on an unknown rank and yields the dimensions otherwise: a
 				// rank-only requirement, like `len` (#809), whose products are the dimensions themselves and keep the taint at lost
 				// coverage for per-axis consumption downstream (issue 882). Tuple-unpacking is not this surface: it lowers to
-				// constant-index property reads in this IR, reaching the sinks through the subscript narrowing above.
+				// constant-index property reads in this IR, reaching the sinks through the subscript narrowing above, which takes an
+				// unpacked loop element as any axis, and an `enumerate` index as none (issue 1386).
 				if (use instanceof EachElementGetInstruction each && !valueColored && shapeDescriptors.containsKey(valueNumber)
 						&& each.getUse(0) == valueNumber) {
 					AxisRead base = shapeDescriptors.get(valueNumber);
@@ -1160,6 +1172,36 @@ class StaticShapeReadAnalysis {
 	 */
 	private static boolean isShapeVector(int value, Map<Integer, Set<Integer>> valueProvenance, Map<Integer, AxisRead> shapeDescriptors) {
 		return shapeDescriptors.containsKey(value) && !valueProvenance.containsKey(value);
+	}
+
+	/**
+	 * True iff {@code value} is a loop's element: a read of the iterated value keyed by the loop's cursor, which is how a {@code for} over
+	 * a collection lowers.
+	 *
+	 * @param value The value number.
+	 * @param defUse The def-use of the node defining {@code value}.
+	 * @return True iff {@code value} is a loop's element.
+	 */
+	private static boolean isLoopElement(int value, DefUse defUse) {
+		return defUse.getDef(value) instanceof AstPropertyRead read && defUse.getDef(read.getMemberRef()) instanceof EachElementGetInstruction;
+	}
+
+	/**
+	 * True iff the loop element {@code element} iterates the result of an {@code enumerate} call, by every target's declaring class, the
+	 * builtin's summary class.
+	 *
+	 * @param node The node defining {@code element}.
+	 * @param element The loop element's value number, per {@link #isLoopElement(int, DefUse)}.
+	 * @param defUse The def-use of {@code node}.
+	 * @return True iff {@code element} is an element of an {@code enumerate} result.
+	 */
+	private boolean enumerates(CGNode node, int element, DefUse defUse) {
+		if (!(defUse.getDef(((AstPropertyRead) defUse.getDef(element)).getObjectRef()) instanceof PythonInvokeInstruction invoke))
+			return false;
+
+		Set<CGNode> targets = this.callGraph.getPossibleTargets(node, invoke.getCallSite());
+		return !targets.isEmpty() && targets.stream()
+				.allMatch(target -> PythonTypes.ENUMERATE_BUILTIN.equals(target.getMethod().getDeclaringClass().getReference()));
 	}
 
 	/** True iff {@code invoke} calls the built-in {@code slice} constructor (how a Python {@code x[a:b:c]} subscript is modeled). */
