@@ -156,9 +156,10 @@ def merged_static(x):
 
 def merged_into_shape(x):
     dims = x.shape.as_list()
+    first = x[0, 0]
     leading = tf.shape(x)[0]
     if len(dims) > 1:
-        leading = x[0, 0]
+        leading = first
     dims[0] = leading
     return x * np.prod(dims)
 
