@@ -14443,12 +14443,88 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		assertNotEquals("So `store_constant`'s signature is not withheld for a statically-read axis.",
 				Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES),
 				storeConstant.getInferredInputSignatureAbsenceReason());
+	}
 
-		// TODO: `store_indexed`'s store is keyed by a tuple holding `x.shape[1]` as an index, not as a slice bound, so it is no slice-bound
-		// sink. Under a wildcard the index is None, which NumPy takes as a new axis, so the store silently writes every row:
-		// https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1386.
-		assertFalse("`store_indexed` indexes its store by `x.shape[1]`, which bounds no slice.",
-				getFunction("store_indexed").getHasUnresolvedStaticallyReadAxes());
+	/**
+	 * Pins the unresolved statically-read-axis condition (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/811) for a
+	 * statically-read axis used as a subscript key (https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1386). Under a
+	 * wildcard at axis 1, {@code x.shape[1]} is {@code None}, which NumPy takes in an index as a new axis, so each subscript silently
+	 * computes something else: {@code mask[None] = 1.0} fills every row, and {@code table[None]} reads the whole table. Each form lowers
+	 * differently, so each has its own function. The key is the axis itself in {@code store_index} and {@code read_index}, a tuple holding
+	 * it in {@code store_tuple}, {@code store_tuple_slice} and {@code read_tuple}, and a key of the {@code slice} builtin's call, which an
+	 * extended slice read lowers to, in {@code read_tuple_slice} and {@code read_last_of_four}, the latter past the three positions a
+	 * slice's bounds take. {@code read_literal} and {@code store_literal} subscript by literals and read no axis. The {@code _pinned} forms
+	 * key by {@code x.shape[0]}, which every call pins, so their signatures are not withheld. The {@code enumerate} forms iterate a shape
+	 * whose axis 0 every call varies. Their index is a count, never None, so keying by it reads no axis, unpacked
+	 * ({@code enumerate_index}), subscripted ({@code enumerate_tuple_index}) or counted from {@code start} ({@code enumerate_start}), nor
+	 * does keying the {@code tf.shape} fallback by it ({@code dynamic_fallback}). The element paired with it may be any axis
+	 * ({@code enumerate_element}).
+	 */
+	@Test
+	public void testUnresolvedStaticallyReadAxisAsSubscriptKey() throws Exception {
+		this.setInferInputSignatures(true);
+
+		// Each subscript is checked before any assertion, so a failure names every form that lost its sink rather than only the first.
+		List<String> subscripts = List.of("store_index", "read_index", "store_tuple", "store_tuple_slice", "read_tuple", "read_tuple_slice",
+				"read_last_of_four");
+		List<String> unflagged = new ArrayList<>();
+		List<String> notWithheld = new ArrayList<>();
+
+		for (String name : subscripts) {
+			Function function = getFunction(name);
+
+			if (!Boolean.TRUE.equals(function.getHasUnresolvedStaticallyReadAxes()))
+				unflagged.add(name);
+
+			if (!Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES)
+					.equals(function.getInferredInputSignatureAbsenceReason()))
+				notWithheld.add(name);
+		}
+
+		assertEquals("Each subscript is keyed by `x.shape[1]`, which a wildcard makes None.", List.of(), unflagged);
+		assertEquals("So each subscript's signature is withheld.", List.of(), notWithheld);
+
+		for (String name : List.of("read_literal", "store_literal")) {
+			Function function = getFunction(name);
+			assertFalse("`" + name + "` subscripts by literals and reads no axis.", function.getHasUnresolvedStaticallyReadAxes());
+			assertNotEquals("So `" + name + "`'s signature is not withheld for a statically-read axis.",
+					Optional.of(InferenceResult.AbsenceReason.WITHHELD_STATICALLY_READ_AXES),
+					function.getInferredInputSignatureAbsenceReason());
+		}
+
+		// Each call passes the same extent at axis 0, so a key read there is pinned by the signature. Each form keeps that axis rather than
+		// losing it on the way to the sink, which would withhold the signature for the wildcard at axis 1.
+		List<String> pinned = List.of("read_index_pinned", "read_tuple_pinned", "store_tuple_slice_pinned", "read_tuple_slice_pinned");
+		List<String> pinnedUnresolved = new ArrayList<>();
+
+		for (String name : pinned)
+			if (!Boolean.FALSE.equals(getFunction(name).getHasUnresolvedStaticallyReadAxes()))
+				pinnedUnresolved.add(name);
+
+		assertEquals("Each subscript is keyed by `x.shape[0]`, which the signature pins.", List.of(), pinnedUnresolved);
+
+		// Each call of the `enumerate` forms passes the same extent at axis 1 and a different one at axis 0. An `enumerate` index is a
+		// count, never None, so keying by it, unpacked, subscripted or counted from `start`, reads no axis. Neither does the fallback to
+		// `tf.shape` the index keys in `dynamic_fallback`, which reads a dimension at run time.
+		List<String> counted = List.of("enumerate_index", "enumerate_tuple_index", "enumerate_start", "dynamic_fallback");
+		List<String> countedUnresolved = new ArrayList<>();
+
+		for (String name : counted)
+			if (!Boolean.FALSE.equals(getFunction(name).getHasUnresolvedStaticallyReadAxes()))
+				countedUnresolved.add(name);
+
+		assertEquals("Each key is an `enumerate` index, which holds no dimension.", List.of(), countedUnresolved);
+
+		// The element an `enumerate` pairs with its index may be any axis, here the one each call varies, not the axis its position in the
+		// pair names.
+		assertTrue("`enumerate_element`'s key is an axis, any of them.",
+				getFunction("enumerate_element").getHasUnresolvedStaticallyReadAxes());
+
+		// TODO: `field_unrelated` stores `x.shape[1]` in `self.n` and keys its read by `self.k`, which holds no dimension. The write taints
+		// the whole receiver, so `self.k` is taken as the axis too:
+		// https://github.com/ponder-lab/Hybridize-Functions-Refactoring/issues/1420.
+		assertTrue("`field_unrelated`'s key is taken as the axis stored in another attribute.",
+				getFunction("Recorded.field_unrelated").getHasUnresolvedStaticallyReadAxes());
 	}
 
 	/**
