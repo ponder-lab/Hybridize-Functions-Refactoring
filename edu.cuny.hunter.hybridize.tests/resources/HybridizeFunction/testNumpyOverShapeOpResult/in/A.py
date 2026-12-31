@@ -76,6 +76,74 @@ def merged_after_read(x):
     return x * np.prod(dims)
 
 
+def listed(x):
+    return x * np.prod([tf.shape(x)[0], 3])
+
+
+def stored(x):
+    dims = [1, 1]
+    dims[0] = tf.shape(x)[0]
+    return x * np.prod(dims)
+
+
+def leading_pair(t):
+    return tf.shape(t)[0], 1
+
+
+def through_pair(x):
+    return x * np.prod(leading_pair(x))
+
+
+def shape_list(tensor):
+    static = tensor.shape.as_list()
+    dynamic = tf.shape(tensor)
+    return [dynamic[i] if s is None else s for i, s in enumerate(static)]
+
+
+def through_comprehension(x):
+    return tf.reshape(x, [np.prod(shape_list(x)[:1]), -1])
+
+
+def get_cast_shape_list(tensor):
+    shape = tensor.shape.as_list()
+    dyn_shape = tf.shape(tensor)
+    for index, dim in enumerate(shape):
+        if dim is None:
+            shape[index] = tf.cast(dyn_shape[index], tf.int32)
+    return shape
+
+
+def through_cast_patcher(x):
+    return tf.reshape(x, [np.prod(get_cast_shape_list(x)[:1]), -1])
+
+
+def get_helper_shape_list(tensor):
+    shape = tensor.shape.as_list()
+    dyn_shape = dims(tensor)
+    for index, dim in enumerate(shape):
+        if dim is None:
+            shape[index] = dyn_shape[index]
+    return shape
+
+
+def through_helper_patcher(x):
+    return tf.reshape(x, [np.prod(get_helper_shape_list(x)[:1]), -1])
+
+
+def listed_patcher(x):
+    dims = [x.shape[0], x.shape[1]]
+    if dims[0] is None:
+        dims[0] = tf.shape(x)[0]
+    return tf.reshape(x, [np.prod(dims[:1]), -1])
+
+
+def through_closure(x):
+    def leading():
+        return tf.shape(x)[0]
+
+    return x * np.square(leading())
+
+
 def attribute_sliced(x):
     return tf.reshape(x, [np.prod(x.shape[:1]), -1])
 
@@ -91,4 +159,12 @@ assert through_patcher(m).shape == (3, 4)
 assert through_slice_patcher(m).shape == (3, 4)
 assert float(tf.reduce_sum(merged_into_list(m, 2))) == 24.0
 assert float(tf.reduce_sum(merged_after_read(m))) == 12.0
+assert float(tf.reduce_sum(listed(m))) == 12.0 * 9.0
+assert float(tf.reduce_sum(stored(m))) == 12.0 * 3.0
+assert float(tf.reduce_sum(through_pair(m))) == 12.0 * 3.0
+assert through_comprehension(m).shape == (3, 4)
+assert through_cast_patcher(m).shape == (3, 4)
+assert through_helper_patcher(m).shape == (3, 4)
+assert listed_patcher(m).shape == (3, 4)
+assert float(tf.reduce_sum(through_closure(m))) == 12.0 * 9.0
 assert attribute_sliced(m).shape == (3, 4)
