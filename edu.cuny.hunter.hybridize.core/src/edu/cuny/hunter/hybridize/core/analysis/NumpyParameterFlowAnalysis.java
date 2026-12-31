@@ -807,7 +807,10 @@ class NumpyParameterFlowAnalysis {
 
 								for (int d = 0; d < invoke.getNumberOfDefs(); d++)
 									colorValue(invoke.getDef(d), valueTainted, shapeTainted, symbolic, worklist);
-							} else if (r.returnsSymbolic())
+							} else if (r.returnsSymbolic() && !hasTaintedArgument(invoke, valueTainted, shapeTainted))
+								// A call passing a tainted argument is crossed with that argument's color, which decides whether it returns
+								// a shape op's result: this scan, from the closure alone, can't see such a result merge with the
+								// argument's static extent, as a comprehension's element does (issue 1377).
 								for (int d = 0; d < invoke.getNumberOfDefs(); d++)
 									colorSymbolic(invoke.getDef(d), valueTainted, shapeTainted, symbolic, worklist);
 						}
@@ -1422,6 +1425,22 @@ class NumpyParameterFlowAnalysis {
 
 		if (valueTainted.add(value) | symbolic.remove(value))
 			worklist.push(value);
+	}
+
+	/**
+	 * True iff {@code invoke} passes a value- or shape-tainted argument.
+	 *
+	 * @param invoke The call.
+	 * @param valueTainted The value-tainted values.
+	 * @param shapeTainted The shape-tainted values.
+	 * @return True iff an argument of {@code invoke}, past its callee, is tainted.
+	 */
+	private static boolean hasTaintedArgument(PythonInvokeInstruction invoke, Set<Integer> valueTainted, Set<Integer> shapeTainted) {
+		for (int j = 1; j < invoke.getNumberOfUses(); j++)
+			if (valueTainted.contains(invoke.getUse(j)) || shapeTainted.contains(invoke.getUse(j)))
+				return true;
+
+		return false;
 	}
 
 	/**
