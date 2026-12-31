@@ -16970,17 +16970,19 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 	 * slice of what {@code dims} returns, {@code tf.shape(t)}. {@code merged_into_list} writes into a list a value that is either an
 	 * element of {@code tf.shape(x)} or its other parameter, which the walk takes as a tensor, as it takes every parameter, and takes NumPy
 	 * over the list. {@code merged_after_read} does the same with an element of its own parameter, read before the shape op, so the walk
-	 * reaches the merge from the shape op first. A container holding an element of {@code tf.shape(x)} holds a tensor: {@code listed} takes
-	 * NumPy over a list literal holding one, {@code stored} over a list it stores one in, and {@code through_pair} over a tuple
-	 * {@code leading_pair} returns holding one. {@code through_closure} takes NumPy over what a nested function returns, an element of
-	 * {@code tf.shape(x)} it reads through its closure. The controls stay permitted: {@code attribute_sliced} takes NumPy over a slice of
-	 * {@code x.shape}, a {@code TensorShape} static in a trace that sees a static shape, and {@code through_patcher} over a slice of BERT's
-	 * {@code get_shape_list}, which writes {@code tf.shape(t)[i]} into {@code t.shape.as_list()} only at a dimension whose static extent is
-	 * None, so the list's shape color still decides the verdict. {@code through_slice_patcher} patches the same way with a slice of
-	 * {@code tf.shape(t)}, {@code through_cast_patcher} with a cast of the element, and {@code through_helper_patcher} with an element of
-	 * what {@code dims} returns. {@code listed_patcher} patches a list it builds from {@code x.shape}'s extents.
-	 * {@code through_comprehension}'s {@code shape_list} builds a list choosing per dimension between the static extent and the element, in
-	 * a comprehension that reads {@code tf.shape(tensor)} through its closure.
+	 * reaches the merge from the shape op first. {@code merged_into_shape} writes such a merge into {@code x.shape.as_list()}, which a
+	 * merge of a tensor makes hold one, though the list is shape metadata. A container holding an element of {@code tf.shape(x)} holds a
+	 * tensor: {@code listed} takes NumPy over a list literal holding one, {@code stored} over a list it stores one in, and
+	 * {@code through_pair} over a tuple {@code leading_pair} returns holding one. {@code through_closure} takes NumPy over what a nested
+	 * function returns, an element of {@code tf.shape(x)} it reads through its closure. The controls stay permitted:
+	 * {@code attribute_sliced} takes NumPy over a slice of {@code x.shape}, a {@code TensorShape} static in a trace that sees a static
+	 * shape, and {@code through_patcher} over a slice of BERT's {@code get_shape_list}, which writes {@code tf.shape(t)[i]} into
+	 * {@code t.shape.as_list()} only at a dimension whose static extent is None, so the list's shape color still decides the verdict.
+	 * {@code through_slice_patcher} patches the same way with a slice of {@code tf.shape(t)}, {@code through_cast_patcher} with a cast of
+	 * the element, and {@code through_helper_patcher} with an element of what {@code dims} returns. {@code listed_patcher} patches a list
+	 * it builds from {@code x.shape}'s extents. {@code through_comprehension}'s {@code shape_list} builds a list choosing per dimension
+	 * between the static extent and the element, in a comprehension that reads {@code tf.shape(tensor)} through its closure, and
+	 * {@code merged_static} takes NumPy over a list literal holding the same choice made in the function itself.
 	 */
 	@Test
 	public void testNumpyOverShapeOpResult() throws Exception {
@@ -16988,19 +16990,19 @@ public class HybridizeFunctionRefactoringTest extends RefactoringTest {
 		List<String> unflagged = new ArrayList<>();
 
 		for (String name : List.of("shape_sliced", "shape_element", "sized", "ranked", "through_helper", "merged_into_list",
-				"merged_after_read", "listed", "stored", "through_pair", "through_closure"))
+				"merged_after_read", "merged_into_shape", "listed", "stored", "through_pair", "through_closure"))
 			if (!getFunction(name).getHasNumpyCallsOnParameters())
 				unflagged.add(name);
 
 		assertEquals("Each function takes NumPy over a shape op's result, a tensor in a trace.", List.of(), unflagged);
 
 		for (String name : List.of("shape_sliced", "shape_element", "sized", "ranked", "through_helper", "merged_into_list",
-				"merged_after_read", "listed", "stored", "through_pair", "through_closure"))
+				"merged_after_read", "merged_into_shape", "listed", "stored", "through_pair", "through_closure"))
 			assertNotNull("`" + name + "` fails with HAS_NUMPY_CALLS_ON_PARAMETERS.", getFunction(name).getStatus()
 					.getEntryMatchingCode(Function.PLUGIN_ID, PreconditionFailure.HAS_NUMPY_CALLS_ON_PARAMETERS.getCode()));
 
 		for (String name : List.of("attribute_sliced", "through_patcher", "through_slice_patcher", "through_cast_patcher",
-				"through_helper_patcher", "through_comprehension", "listed_patcher"))
+				"through_helper_patcher", "through_comprehension", "listed_patcher", "merged_static"))
 			assertFalse("`" + name + "` takes NumPy over static shape metadata only.", getFunction(name).getHasNumpyCallsOnParameters());
 	}
 

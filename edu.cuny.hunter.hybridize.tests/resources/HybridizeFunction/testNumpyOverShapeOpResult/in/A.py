@@ -148,6 +148,21 @@ def attribute_sliced(x):
     return tf.reshape(x, [np.prod(x.shape[:1]), -1])
 
 
+def merged_static(x):
+    static = x.shape[0]
+    leading = tf.shape(x)[0] if static is None else static
+    return tf.reshape(x, [np.prod([leading, 1]), -1])
+
+
+def merged_into_shape(x):
+    dims = x.shape.as_list()
+    leading = tf.shape(x)[0]
+    if len(dims) > 1:
+        leading = x[0, 0]
+    dims[0] = leading
+    return x * np.prod(dims)
+
+
 m = tf.ones((3, 4))
 
 assert shape_sliced(m).shape == (3, 4)
@@ -168,3 +183,5 @@ assert through_helper_patcher(m).shape == (3, 4)
 assert listed_patcher(m).shape == (3, 4)
 assert float(tf.reduce_sum(through_closure(m))) == 12.0 * 9.0
 assert attribute_sliced(m).shape == (3, 4)
+assert merged_static(m).shape == (3, 4)
+assert float(tf.reduce_sum(merged_into_shape(m))) == 12.0 * 4.0
