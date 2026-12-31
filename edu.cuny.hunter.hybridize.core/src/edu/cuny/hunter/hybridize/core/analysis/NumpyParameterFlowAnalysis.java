@@ -205,7 +205,8 @@ class NumpyParameterFlowAnalysis {
 		if (sources.isEmpty())
 			return null;
 
-		return this.scanForTaintedNumpySinks(node, sources, new HashSet<>(), new HashMap<>(), new HashSet<>(), new HashMap<>());
+		return this.scanForTaintedNumpySinks(node, sources, new HashSet<>(), new HashMap<>(), new HashSet<>(), new HashMap<>(),
+				new HashSet<>());
 	}
 
 	/**
@@ -650,9 +651,11 @@ class NumpyParameterFlowAnalysis {
 	 * value is returned <em>or</em> any returned shape lacks a descriptor (provenance is dropped rather than partially trusted);
 	 * conflicting tracked returns merge to the ambiguous descriptor instead. The {@code staticReads} are the shapes NumPy reads that are
 	 * static in every analysis context, which are safe only where the emitted input signature keeps them static (issue 1372).
+	 * {@code returnsSymbolic} is whether the node returns a shape op's result, its slice or its element, or a container holding one, a
+	 * tensor that carries no argument's value (issue 1377).
 	 */
-	private record NumpyScanResult(boolean sink, boolean valueEscapes, ShapeDescriptor returnDescriptor, boolean untraceable,
-			Set<ShapeDescriptor> staticReads) {
+	private record NumpyScanResult(boolean sink, boolean valueEscapes, boolean returnsSymbolic, ShapeDescriptor returnDescriptor,
+			boolean untraceable, Set<ShapeDescriptor> staticReads) {
 	}
 
 	/**
@@ -696,30 +699,33 @@ class NumpyParameterFlowAnalysis {
 	 * @param shapeDescriptorSeed The descriptors of the shape-tainted value numbers whose provenance is tracked.
 	 * @param lexicalValueSeed The value-tainted lexical variables, as (name, defining scope).
 	 * @param lexicalShapeSeed The shape-tainted lexical variables, each with its {@link ShapeDescriptor} ({@code null} when untracked).
+	 * @param lexicalSymbolicSeed The value-tainted lexical variables written only a shape op's result, its slice or its element (issue
+	 *        1377), a subset of {@code lexicalValueSeed}.
 	 * @return The scan's result.
 	 */
 	private NumpyScanResult scanForTaintedNumpySinks(CGNode node, Set<Integer> valueSeed, Set<Integer> shapeSeed,
 			Map<Integer, ShapeDescriptor> shapeDescriptorSeed, Set<Pair<String, String>> lexicalValueSeed,
-			Map<Pair<String, String>, ShapeDescriptor> lexicalShapeSeed) {
+			Map<Pair<String, String>, ShapeDescriptor> lexicalShapeSeed, Set<Pair<String, String>> lexicalSymbolicSeed) {
 		Map<Integer, String> descriptorKey = new TreeMap<>();
 		shapeDescriptorSeed.forEach((value, descriptor) -> descriptorKey.put(value, this.renderDescriptorForMemoKey(descriptor)));
 		Map<String, String> lexicalShapeKey = new TreeMap<>();
 		lexicalShapeSeed.forEach((name, descriptor) -> lexicalShapeKey.put(name.toString(),
 				descriptor == null ? "?" : this.renderDescriptorForMemoKey(descriptor)));
 		String key = this.callGraph.getNumber(node) + ":" + new TreeSet<>(valueSeed) + ":" + new TreeSet<>(shapeSeed) + ":" + descriptorKey
-				+ ":" + new TreeSet<>(lexicalValueSeed.stream().map(Pair::toString).toList()) + ":" + lexicalShapeKey;
+				+ ":" + new TreeSet<>(lexicalValueSeed.stream().map(Pair::toString).toList()) + ":" + lexicalShapeKey + ":"
+				+ new TreeSet<>(lexicalSymbolicSeed.stream().map(Pair::toString).toList());
 		NumpyScanResult cached = this.memo.get(key);
 
 		if (cached != null)
 			return cached;
 
 		// Optimistic cycle guard: a recursive revisit contributes nothing new.
-		this.memo.put(key, new NumpyScanResult(false, false, null, false, Set.of()));
+		this.memo.put(key, new NumpyScanResult(false, false, false, null, false, Set.of()));
 
 		IR ir = node.getIR();
 
 		if (ir == null)
-			return new NumpyScanResult(false, false, null, false, Set.of());
+			return new NumpyScanResult(false, false, false, null, false, Set.of());
 
 		DefUse defUse = node.getDU();
 		Set<Integer> valueTainted = new HashSet<>(valueSeed);
@@ -736,15 +742,25 @@ class NumpyParameterFlowAnalysis {
 		// The tainted lexical variables: those inherited from the caller, and those this node writes from a tainted value (issue 1061).
 		Set<Pair<String, String>> lexicalValues = new HashSet<>(lexicalValueSeed);
 		Map<Pair<String, String>, ShapeDescriptor> lexicalShapes = new HashMap<>(lexicalShapeSeed);
+		// The value-tainted lexical variables written only a shape op's result, its slice or its element (issue 1377).
+		Set<Pair<String, String>> lexicalSymbolic = new HashSet<>(lexicalSymbolicSeed);
 
 		for (Pair<String, String> name : lexicalValues)
-			colorLexicalReads(ir, name, true, null, valueTainted, shapeTainted, symbolic, shapeDescriptors, worklist);
+			colorLexicalReads(ir, name, true, lexicalSymbolic.contains(name), null, valueTainted, shapeTainted, symbolic, shapeDescriptors,
+					worklist);
 
-		lexicalShapes.forEach((name, descriptor) -> colorLexicalReads(ir, name, false, descriptor, valueTainted, shapeTainted, symbolic,
-				shapeDescriptors, worklist));
+		lexicalShapes.forEach((name, descriptor) -> colorLexicalReads(ir, name, false, false, descriptor, valueTainted, shapeTainted,
+				symbolic, shapeDescriptors, worklist));
 
 		boolean sink = false;
 		boolean valueEscapes = false;
+		boolean returnsSymbolic = false;
+		// The containers a shape op's result, its slice or its element is written into, and those a shape-tainted value is written
+		// into, which decide the former's color once the walk settles (issue 1377).
+		Map<Integer, Set<Integer>> symbolicWrites = new HashMap<>();
+		Set<Integer> shapeWrites = new HashSet<>();
+		// The merges a shape-tainted value reaches, each choosing per dimension between a static extent and a shape op's (issue 1377).
+		Set<Integer> shapePhis = new HashSet<>();
 		// Python applied to a tensor in a way tracing cannot carry, from a callee or a closure (issue 1074); this node's own uses are read
 		// after the walk.
 		boolean untraceable = false;
@@ -773,7 +789,8 @@ class NumpyParameterFlowAnalysis {
 								continue;
 
 							NumpyScanResult r = this.scanForTaintedNumpySinks(target, new HashSet<>(), new HashSet<>(), new HashMap<>(),
-									enclosingNames(target, lexicalValues), enclosingNames(target, lexicalShapes));
+									enclosingNames(target, lexicalValues), enclosingNames(target, lexicalShapes),
+									enclosingNames(target, lexicalSymbolic));
 
 							if (r.sink())
 								sink = true;
@@ -788,7 +805,9 @@ class NumpyParameterFlowAnalysis {
 
 								for (int d = 0; d < invoke.getNumberOfDefs(); d++)
 									colorValue(invoke.getDef(d), valueTainted, shapeTainted, symbolic, worklist);
-							}
+							} else if (r.returnsSymbolic())
+								for (int d = 0; d < invoke.getNumberOfDefs(); d++)
+									colorSymbolic(invoke.getDef(d), valueTainted, shapeTainted, symbolic, worklist);
 						}
 					}
 
@@ -797,7 +816,8 @@ class NumpyParameterFlowAnalysis {
 				// them; with no call site here, its result colors nothing.
 				for (CGNode nested : nestedNodes(this.callGraph, node, lexicalValues, lexicalShapes.keySet())) {
 					NumpyScanResult r = this.scanForTaintedNumpySinks(nested, new HashSet<>(), new HashSet<>(), new HashMap<>(),
-							enclosingNames(nested, lexicalValues), enclosingNames(nested, lexicalShapes));
+							enclosingNames(nested, lexicalValues), enclosingNames(nested, lexicalShapes),
+							enclosingNames(nested, lexicalSymbolic));
 
 					if (r.sink())
 						sink = true;
@@ -807,6 +827,15 @@ class NumpyParameterFlowAnalysis {
 
 					staticReads.addAll(r.staticReads());
 				}
+
+				// A container holding a shape op's result, its slice or its element is a tensor-holding container unless it is shape
+				// metadata, or holds shape metadata, whose patched dimensions the shape color already declines NumPy over, as in BERT's
+				// `get_shape_list`, or each such element merges a static extent, as in `[d[i] if s is None else s for i, s in ...]`
+				// (issue 1377). Decided once the walk settles, so the order the writes are reached in doesn't matter.
+				symbolicWrites.forEach((container, values) -> {
+					if (!shapeTainted.contains(container) && !shapeWrites.contains(container) && !shapePhis.containsAll(values))
+						colorSymbolic(container, valueTainted, shapeTainted, symbolic, worklist);
+				});
 
 				if (worklist.isEmpty())
 					break;
@@ -835,14 +864,22 @@ class NumpyParameterFlowAnalysis {
 							if (valueColored) {
 								lexicalShapes.remove(name);
 
-								if (lexicalValues.add(name))
-									colorLexicalReads(ir, name, true, null, valueTainted, shapeTainted, symbolic, shapeDescriptors,
+								// A variable written only a shape op's result stays one in its reads (issue 1377), and one written
+								// any other value becomes a value in them.
+								if (symbolicColored) {
+									if (lexicalValues.add(name)) {
+										lexicalSymbolic.add(name);
+										colorLexicalReads(ir, name, true, true, null, valueTainted, shapeTainted, symbolic,
+												shapeDescriptors, worklist);
+									}
+								} else if (lexicalValues.add(name) | lexicalSymbolic.remove(name))
+									colorLexicalReads(ir, name, true, false, null, valueTainted, shapeTainted, symbolic, shapeDescriptors,
 											worklist);
 							} else if (!lexicalValues.contains(name) && !lexicalShapes.containsKey(name)) {
 								ShapeDescriptor descriptor = shapeDescriptors.get(valueNumber);
 								lexicalShapes.put(name, descriptor);
-								colorLexicalReads(ir, name, false, descriptor, valueTainted, shapeTainted, symbolic, shapeDescriptors,
-										worklist);
+								colorLexicalReads(ir, name, false, false, descriptor, valueTainted, shapeTainted, symbolic,
+										shapeDescriptors, worklist);
 							}
 						}
 
@@ -958,6 +995,7 @@ class NumpyParameterFlowAnalysis {
 					}
 
 					boolean calleeValueEscapes = false;
+					boolean calleeReturnsSymbolic = false;
 					boolean analyzedCallee = false;
 					// True iff a target's body can't say how the result derives from the arguments.
 					boolean resultSuppliedAtCall = false;
@@ -1010,7 +1048,8 @@ class NumpyParameterFlowAnalysis {
 							analyzedCallee = true;
 
 							NumpyScanResult r = this.scanForTaintedNumpySinks(target, targetValueSeed, targetShapeSeed,
-									targetDescriptorSeed, enclosingNames(target, lexicalValues), enclosingNames(target, lexicalShapes));
+									targetDescriptorSeed, enclosingNames(target, lexicalValues), enclosingNames(target, lexicalShapes),
+									enclosingNames(target, lexicalSymbolic));
 
 							if (r.sink())
 								sink = true;
@@ -1018,6 +1057,8 @@ class NumpyParameterFlowAnalysis {
 								untraceable = true;
 							if (r.valueEscapes())
 								calleeValueEscapes = true;
+							if (r.returnsSymbolic())
+								calleeReturnsSymbolic = true;
 
 							// A read the callee's NumPy makes of one of its parameters' shapes is a read of the argument's shape here.
 							for (ShapeDescriptor read : r.staticReads())
@@ -1038,8 +1079,12 @@ class NumpyParameterFlowAnalysis {
 					// value was not analyzed: the engine supplies its result at the call, so the call is taken as one with no target.
 					boolean hasValueArg = !valueSlots.isEmpty();
 					boolean shapeExtractor = analyzedCallee && !calleeValueEscapes && !resultSuppliedAtCall;
-					boolean resultValue = hasValueArg && !shapeExtractor;
-					boolean resultShape = !resultValue && (hasValueArg || !shapeSlots.isEmpty());
+					// A call whose value-tainted arguments are all shape ops' results, such as `tf.cast(tf.shape(t)[i], tf.int64)`, returns
+					// another, and a callee returning one returns a tensor (issue 1377); neither carries an argument's value.
+					boolean symbolicArgs = hasValueArg && valueSlots.stream().allMatch(j -> symbolic.contains(invoke.getUse(j)));
+					boolean resultValue = hasValueArg && !shapeExtractor && !symbolicArgs;
+					boolean resultSymbolic = !resultValue && (hasValueArg && !shapeExtractor || calleeReturnsSymbolic);
+					boolean resultShape = !resultValue && !resultSymbolic && (hasValueArg || !shapeSlots.isEmpty());
 
 					if (resultValue)
 						valueEscapes = true;
@@ -1060,6 +1105,8 @@ class NumpyParameterFlowAnalysis {
 
 						if (resultValue)
 							colorValue(def, valueTainted, shapeTainted, symbolic, worklist);
+						else if (resultSymbolic)
+							colorSymbolic(def, valueTainted, shapeTainted, symbolic, worklist);
 						else if (resultShape)
 							if (resultDescriptor != null)
 								colorShapeFrom(def, resultDescriptor, valueTainted, shapeTainted, shapeDescriptors, worklist);
@@ -1071,7 +1118,10 @@ class NumpyParameterFlowAnalysis {
 				}
 
 				if (use instanceof SSAReturnInstruction) {
-					if (valueColored)
+					// A returned shape op's result carries no argument's value back, but it is a tensor at the caller (issue 1377).
+					if (symbolicColored)
+						returnsSymbolic = true;
+					else if (valueColored)
 						valueEscapes = true;
 					else {
 						// A returned shape-tainted value carries its descriptor back to the caller (issue 756). Conflicting descriptors
@@ -1098,16 +1148,21 @@ class NumpyParameterFlowAnalysis {
 				// carry no provenance, and numpy over a shape without provenance is permitted at every sink (issue 751), so it would add no
 				// decline, while a returned untracked shape drops the descriptor the node's other returns carry (issue 756), which could
 				// lose one.
-				// A shape op's result, a slice or an element of it, written into a container leaves the container's color (issue 1377). It
-				// patches a dimension whose static extent is unknown, as in BERT's `get_shape_list`, which writes `tf.shape(t)[i]` into
-				// `t.shape.as_list()` only where the static extent is None, so the container's shape color already declines NumPy over
-				// that dimension. Without branch sensitivity, taking the write as a value would decline NumPy over every dimension of the
-				// container, though the write happens only at the dimensions the shape color declines.
+				// A shape op's result, a slice or an element of it, written into shape metadata, or into a container holding some, leaves
+				// the container's color (issue 1377). It patches a dimension whose static extent is unknown, as in BERT's
+				// `get_shape_list`, which writes `tf.shape(t)[i]` into `t.shape.as_list()` only where the static extent is None, so the
+				// container's shape color already declines NumPy over that dimension. Without branch sensitivity, taking the write as a
+				// value would decline NumPy over every dimension of the container, though the write happens only at the dimensions the
+				// shape color declines. Into any other container, such as a list literal, it makes the container hold a tensor. Which
+				// applies is decided once the walk settles.
 				if (use instanceof AstPropertyWrite write && write.getValue() == valueNumber) {
-					if (valueColored && !symbolicColored) {
+					if (symbolicColored)
+						symbolicWrites.computeIfAbsent(write.getObjectRef(), _ -> new HashSet<>()).add(valueNumber);
+					else if (valueColored) {
 						valueEscapes = true;
 						colorValue(write.getObjectRef(), valueTainted, shapeTainted, symbolic, worklist);
-					}
+					} else
+						shapeWrites.add(write.getObjectRef());
 
 					continue;
 				}
@@ -1117,6 +1172,9 @@ class NumpyParameterFlowAnalysis {
 				// value and is no escape of the argument's value (issue 1377).
 				if (valueColored && !symbolicColored)
 					valueEscapes = true;
+
+				if (!valueColored && use instanceof SSAPhiInstruction)
+					shapePhis.add(use.getDef());
 
 				for (int d = 0; d < use.getNumberOfDefs(); d++) {
 					int def = use.getDef(d);
@@ -1151,24 +1209,27 @@ class NumpyParameterFlowAnalysis {
 				staticReads.add(descriptor);
 		}
 
-		NumpyScanResult result = new NumpyScanResult(sink, valueEscapes, returnedUntrackedShape ? null : returnDescriptor, untraceable,
-				Set.copyOf(staticReads));
+		NumpyScanResult result = new NumpyScanResult(sink, valueEscapes, returnsSymbolic, returnedUntrackedShape ? null : returnDescriptor,
+				untraceable, Set.copyOf(staticReads));
 		this.memo.put(key, result);
 		return result;
 	}
 
 	/**
-	 * Colors the definitions of this IR's lexical reads of {@code name} (issue 1061): with the value taint when {@code value}, and
-	 * otherwise with the shape taint, carrying {@code descriptor} when it is tracked.
+	 * Colors the definitions of this IR's lexical reads of {@code name} (issue 1061): with the value taint when {@code value}, as a shape
+	 * op's result when {@code symbolicValue} too (issue 1377), and otherwise with the shape taint, carrying {@code descriptor} when it is
+	 * tracked.
 	 */
-	private static void colorLexicalReads(IR ir, Pair<String, String> name, boolean value, ShapeDescriptor descriptor,
-			Set<Integer> valueTainted, Set<Integer> shapeTainted, Set<Integer> symbolic, Map<Integer, ShapeDescriptor> shapeDescriptors,
-			Deque<Integer> worklist) {
+	private static void colorLexicalReads(IR ir, Pair<String, String> name, boolean value, boolean symbolicValue,
+			ShapeDescriptor descriptor, Set<Integer> valueTainted, Set<Integer> shapeTainted, Set<Integer> symbolic,
+			Map<Integer, ShapeDescriptor> shapeDescriptors, Deque<Integer> worklist) {
 		for (SSAInstruction instruction : ir.getInstructions())
 			if (instruction instanceof AstLexicalRead read)
 				for (Access access : read.getAccesses())
 					if (access.getName().equals(name))
-						if (value)
+						if (value && symbolicValue)
+							colorSymbolic(access.valueNumber(), valueTainted, shapeTainted, symbolic, worklist);
+						else if (value)
 							colorValue(access.valueNumber(), valueTainted, shapeTainted, symbolic, worklist);
 						else if (descriptor != null)
 							colorShapeFrom(access.valueNumber(), descriptor, valueTainted, shapeTainted, shapeDescriptors, worklist);
@@ -1500,7 +1561,10 @@ class NumpyParameterFlowAnalysis {
 		return this.isNumpyRooted(node, invoke.getUse(0), defUse);
 	}
 
-	/** Fully-qualified names of the TensorFlow shape-metadata ops whose results are shape (not value) tainted. */
+	/**
+	 * Fully-qualified names of the TensorFlow shape ops, whose results are tensors carrying no argument's value: value tainted, and marked
+	 * as shape ops' results (issue 1377).
+	 */
 	private static final Set<String> SHAPE_METADATA_FQNS = Set.of("tensorflow.shape", "tensorflow.size", "tensorflow.rank");
 
 	/** True iff {@code invoke}'s callee is a TensorFlow shape-metadata op ({@code tf.shape}/{@code size}/{@code rank}). */
