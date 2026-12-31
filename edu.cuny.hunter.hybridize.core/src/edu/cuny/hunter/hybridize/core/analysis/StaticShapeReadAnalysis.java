@@ -607,9 +607,12 @@ class StaticShapeReadAnalysis {
 				// another key. Nothing need raise, so the subscript silently computes something else. The key is the dimension itself
 				// (`m[d]`, issue 1386), a tuple holding it (`m[d, 0]`, `m[d, :] = v`), or a slice object bounded by it (`m[:d] = v`,
 				// issue 811), the key a store into a slice passes to `__setitem__` (wala/ML#1130). A write into a tuple or a slice
-				// object colors it (below). The key's color stops here: a subscript's result is no dimension.
+				// object colors it (below). The key's color stops here: a subscript's result is no dimension. A subscript of a shape
+				// vector itself is no sink but the vector's narrowing: iterating `x.shape` reads it keyed by the loop's cursor, which
+				// carries the vector's taint.
 				if (use instanceof ReflectiveMemberAccess access && access.getMemberRef() == valueNumber && !valueColored
-						&& shapeDescriptors.containsKey(valueNumber)) {
+						&& shapeDescriptors.containsKey(valueNumber)
+						&& !isShapeVector(access.getObjectRef(), valueProvenance, shapeDescriptors)) {
 					reads.add(shapeDescriptors.get(valueNumber));
 					continue;
 				}
@@ -1145,6 +1148,18 @@ class StaticShapeReadAnalysis {
 			return false;
 
 		return memberName.equals(Util.resolveStringConstant(node, read.getMemberRef(), pointerAnalysis));
+	}
+
+	/**
+	 * True iff {@code value} carries shape taint and no value taint: a shape vector or a dimension read from one.
+	 *
+	 * @param value The value number.
+	 * @param valueProvenance The value-tainted values.
+	 * @param shapeDescriptors The shape-tainted values.
+	 * @return True iff {@code value} is shape-tainted only.
+	 */
+	private static boolean isShapeVector(int value, Map<Integer, Set<Integer>> valueProvenance, Map<Integer, AxisRead> shapeDescriptors) {
+		return shapeDescriptors.containsKey(value) && !valueProvenance.containsKey(value);
 	}
 
 	/** True iff {@code invoke} calls the built-in {@code slice} constructor (how a Python {@code x[a:b:c]} subscript is modeled). */
