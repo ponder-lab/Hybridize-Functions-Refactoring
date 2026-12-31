@@ -754,7 +754,9 @@ class NumpyParameterFlowAnalysis {
 
 		boolean sink = false;
 		boolean valueEscapes = false;
-		boolean returnsSymbolic = false;
+		// The shape ops' results, their slices or elements this node returns, which decide whether it returns one once the walk settles
+		// (issue 1377).
+		Set<Integer> symbolicReturns = new HashSet<>();
 		// The containers a shape op's result, its slice or its element is written into, and those a shape-tainted value is written
 		// into, which decide the former's color once the walk settles (issue 1377).
 		Map<Integer, Set<Integer>> symbolicWrites = new HashMap<>();
@@ -1130,7 +1132,7 @@ class NumpyParameterFlowAnalysis {
 				if (use instanceof SSAReturnInstruction) {
 					// A returned shape op's result carries no argument's value back, but it is a tensor at the caller (issue 1377).
 					if (symbolicColored)
-						returnsSymbolic = true;
+						symbolicReturns.add(valueNumber);
 					else if (valueColored)
 						valueEscapes = true;
 					else {
@@ -1218,6 +1220,11 @@ class NumpyParameterFlowAnalysis {
 					&& this.numpyOverShapeStaticness(descriptor) == ShapeStaticness.STATIC)
 				staticReads.add(descriptor);
 		}
+
+		// A returned merge of a shape op's result with a static extent, as a comprehension's element `d[i] if s is None else s` lowers to,
+		// returns shape metadata, as a container holding one holds it. Read once the walk settles: a value may yet be demoted, or merge
+		// a static extent the walk reaches later.
+		boolean returnsSymbolic = symbolicReturns.stream().anyMatch(v -> symbolic.contains(v) && !shapePhis.contains(v));
 
 		NumpyScanResult result = new NumpyScanResult(sink, valueEscapes, returnsSymbolic, returnedUntrackedShape ? null : returnDescriptor,
 				untraceable, Set.copyOf(staticReads));
