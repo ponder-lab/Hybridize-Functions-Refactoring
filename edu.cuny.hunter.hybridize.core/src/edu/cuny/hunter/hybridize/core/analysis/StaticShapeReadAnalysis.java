@@ -15,7 +15,6 @@ import java.util.TreeSet;
 import com.ibm.wala.cast.ir.ssa.AstLexicalAccess.Access;
 import com.ibm.wala.cast.ir.ssa.AstLexicalRead;
 import com.ibm.wala.cast.ir.ssa.AstLexicalWrite;
-import com.ibm.wala.cast.ir.ssa.AstPropertyRead;
 import com.ibm.wala.cast.ir.ssa.EachElementGetInstruction;
 import com.ibm.wala.cast.python.ipa.callgraph.PythonSSAPropagationCallGraphBuilder;
 import com.ibm.wala.cast.python.ml.client.TensorFlowApis;
@@ -35,6 +34,7 @@ import com.ibm.wala.ssa.SSAConditionalBranchInstruction;
 import com.ibm.wala.ssa.SSAInstruction;
 import com.ibm.wala.ssa.SSAReturnInstruction;
 import com.ibm.wala.ssa.SSAUnaryOpInstruction;
+import com.ibm.wala.types.TypeReference;
 import com.ibm.wala.util.collections.Pair;
 
 /**
@@ -1175,21 +1175,20 @@ class StaticShapeReadAnalysis {
 	}
 
 	/**
-	 * True iff {@code value} is a loop's element: a read of the iterated value keyed by the loop's cursor, which is how a {@code for} over
-	 * a collection lowers.
+	 * True iff {@code value} is a loop's element: the result of the {@code next} call on an {@code iter} call's result that a {@code for}
+	 * lowers to, both marked by the engine as the iteration protocol (wala/ML#1131), unlike a {@code next} call the program makes itself.
 	 *
 	 * @param value The value number.
 	 * @param defUse The def-use of the node defining {@code value}.
 	 * @return True iff {@code value} is a loop's element.
 	 */
 	private static boolean isLoopElement(int value, DefUse defUse) {
-		return defUse.getDef(value) instanceof AstPropertyRead read
-				&& defUse.getDef(read.getMemberRef()) instanceof EachElementGetInstruction;
+		return defUse.getDef(value) instanceof PythonInvokeInstruction next && next.isIterationProtocol()
+				&& defUse.getDef(next.getUse(1)) instanceof PythonInvokeInstruction iter && iter.isIterationProtocol();
 	}
 
 	/**
-	 * True iff the loop element {@code element} iterates the result of an {@code enumerate} call, by every target's declaring class, the
-	 * builtin's summary class.
+	 * True iff the loop element {@code element} iterates the result of an {@code enumerate} call.
 	 *
 	 * @param node The node defining {@code element}.
 	 * @param element The loop element's value number, per {@link #isLoopElement(int, DefUse)}.
@@ -1197,12 +1196,24 @@ class StaticShapeReadAnalysis {
 	 * @return True iff {@code element} is an element of an {@code enumerate} result.
 	 */
 	private boolean enumerates(CGNode node, int element, DefUse defUse) {
-		if (!(defUse.getDef(((AstPropertyRead) defUse.getDef(element)).getObjectRef()) instanceof PythonInvokeInstruction invoke))
-			return false;
+		SSAInstruction next = defUse.getDef(element);
+		SSAInstruction iter = defUse.getDef(next.getUse(1));
+		return defUse.getDef(iter.getUse(1)) instanceof PythonInvokeInstruction enumerate
+				&& this.callsBuiltin(node, enumerate, PythonTypes.ENUMERATE_BUILTIN);
+	}
 
+	/**
+	 * True iff {@code invoke} calls the builtin whose summary class is {@code builtin}, by every call target's declaring class.
+	 *
+	 * @param node The node containing {@code invoke}.
+	 * @param invoke The call.
+	 * @param builtin The builtin's summary class.
+	 * @return True iff every target of {@code invoke} is declared by {@code builtin}, and there is one.
+	 */
+	private boolean callsBuiltin(CGNode node, PythonInvokeInstruction invoke, TypeReference builtin) {
 		Set<CGNode> targets = this.callGraph.getPossibleTargets(node, invoke.getCallSite());
-		return !targets.isEmpty() && targets.stream()
-				.allMatch(target -> PythonTypes.ENUMERATE_BUILTIN.equals(target.getMethod().getDeclaringClass().getReference()));
+		return !targets.isEmpty()
+				&& targets.stream().allMatch(target -> builtin.equals(target.getMethod().getDeclaringClass().getReference()));
 	}
 
 	/** True iff {@code invoke} calls the built-in {@code slice} constructor (how a Python {@code x[a:b:c]} subscript is modeled). */
